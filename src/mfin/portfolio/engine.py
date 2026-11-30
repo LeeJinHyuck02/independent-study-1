@@ -3,8 +3,9 @@
     python -m mfin.portfolio.engine --gamma 5 --aum 1e6          (오늘 기준 추천, 네트워크 필요)
     python -m mfin.portfolio.engine --gamma 5 --aum 1e6 --no-chain  (옵션체인 대신 VIX 사용)
 
-solver="analytic"(기본)은 Merton 엔진의 구간 QP(정확한 해)를 쓴다. solver="neural"은 13주차
-PI-DeepONet 경로를 연결할 자리다.
+solver="analytic"(기본)은 Merton 엔진의 구간 QP(정확한 해)를 쓴다. solver="neural"은 학습된
+PI-DeepONet(:mod:`mfin.deeponet`)으로 같은 구간 정책을 근사하고(연구 비교용), 입력이 학습 분포 밖이면
+엔진 QP로 대체한다. 실제로 쓴 경로는 ``Recommendation.solver``에 남는다.
 """
 
 from __future__ import annotations
@@ -41,17 +42,27 @@ class Recommendation:
     risk: RiskReport
     orders: pd.Series | None  # 주문 수량 (주, 양수 = 매도)
     schedule: ExecutionSchedule | None
-    solver: str
+    solver: str  # 실제로 쓴 경로: "analytic" | "neural" | "neural->analytic (out of distribution)"
     seconds: float
 
 
-def _solve_analytic(state: MarketState, gamma: float, horizon: float) -> tuple[QPResult, np.ndarray]:
+def _solve_analytic(state: MarketState, gamma: float, horizon: float) -> tuple[QPResult, np.ndarray, str]:
     m, S = period_inputs(state.coeffs, 0.0, horizon)
-    return solve_mv_qp(m, S, gamma), merton_unconstrained(m, S, gamma)
+    return solve_mv_qp(m, S, gamma), merton_unconstrained(m, S, gamma), "analytic"
 
 
-def _solve_neural(state: MarketState, gamma: float, horizon: float):
-    raise NotImplementedError("week 13: the PI-DeepONet solver (mfin.deeponet) is not implemented yet")
+def _solve_neural(state: MarketState, gamma: float, horizon: float) -> tuple[QPResult, np.ndarray, str]:
+    """PI-DeepONet의 구간 정책. 승수(lam, eta)는 없고 KKT 잔차도 계산하지 않는다(빈 dict)."""
+    from mfin.deeponet import load_solver
+
+    pi = load_solver().interval_policy(state.coeffs, gamma, horizon)
+    if pi is None:
+        qp, pi_u, _ = _solve_analytic(state, gamma, horizon)
+        return qp, pi_u, "neural->analytic (out of distribution)"
+    m, S = period_inputs(state.coeffs, 0.0, horizon)
+    obj = float(m @ pi - 0.5 * gamma * pi @ S @ pi)
+    qp = QPResult(pi, float("nan"), np.full(len(pi), np.nan), obj, bool(1.0 - pi.sum() < 1e-3), {})
+    return qp, merton_unconstrained(m, S, gamma), "neural"
 
 
 _SOLVERS: dict[str, Callable] = {"analytic": _solve_analytic, "neural": _solve_neural}
@@ -72,7 +83,7 @@ def recommend(
     if solver not in _SOLVERS:
         raise ValueError(f"unknown solver {solver!r}; choose from {sorted(_SOLVERS)}")
     t0 = time.perf_counter()
-    qp, pi_u = _SOLVERS[solver](state, gamma, horizon)
+    qp, pi_u, used = _SOLVERS[solver](state, gamma, horizon)
     seconds = time.perf_counter() - t0
     idx = state.tickers
     weights = pd.Series(np.append(qp.pi, 1.0 - qp.pi.sum()), index=idx + [CASH], name="weight")
@@ -92,7 +103,7 @@ def recommend(
             phi = cfg.phi if cfg.phi is not None else gamma / (2.0 * aum)
             schedule = plan_execution(q0, Lam, Sp, phi, cfg.horizon_days, cfg.n_buckets)
     return Recommendation(state.asof, weights, pd.Series(pi_u, index=idx, name="unconstrained"), qp, report,
-                          orders, schedule, solver, seconds)
+                          orders, schedule, used, seconds)
 
 
 # ------------------------------------------------------------------------------- 실시간 상태

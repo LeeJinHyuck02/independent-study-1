@@ -1,14 +1,17 @@
-"""Rolling-window 백테스트 (모듈 D 1차).
+"""Rolling-window 백테스트 (모듈 D).
 
     python -m mfin.backtest.rolling --config configs/main.toml
     python -m mfin.backtest.rolling --config configs/main.toml --strategies equal_weight,proposed
 
 결과: results/backtest/<설정 이름>/ 에 metrics.csv, nav.csv, weights_<전략>.csv,
-diagnostics_<전략>.csv, nav.png, drawdown.png, weights_proposed.png.
+diagnostics_<전략>.csv, costs_<전략>.csv, nav.png, drawdown.png, weights_proposed.png.
 
 시뮬레이션 규약 (미래참조 방지)
-- 리밸런싱일 t(매월 첫 거래일)의 결정에는 t-1까지의 가격·VIX·금리만 쓴다(행 위치 기준 iloc[:t]).
-- 체결은 t의 종가로 가정한다. 비용(거래액 x cost_bps)을 먼저 NAV에서 빼고 남은 NAV로 비중을 맞춘다.
+- 리밸런싱일 t(매월 또는 매주 첫 거래일)의 결정에는 t-1까지의 가격·VIX·금리·거래량만 쓴다
+  (행 위치 기준 iloc[:t]).
+- 체결은 t의 종가로 가정한다. 비용(비례비용 + 체결 방식별 기대 충격비용, :mod:`mfin.backtest.costs`)을
+  먼저 NAV에서 빼고 남은 NAV로 비중을 맞춘다.
+- ``rebalance_threshold`` > 0이면 목표와 현재 비중의 차이가 모든 자산에서 임계치 이하일 때 거래하지 않는다.
 - 그 사이 보유액은 매일 (1 + 수익률)로 불어나고(비중 표류), 현금은 전날 무위험금리로 붙는다.
 """
 
@@ -18,11 +21,11 @@ import argparse
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
 
 import numpy as np
 import pandas as pd
 
+from mfin.backtest.costs import CostModel, ExecutionCost, ProportionalCost  # noqa: F401 (ProportionalCost 재노출)
 from mfin.backtest.metrics import drawdown, performance_table
 from mfin.backtest.strategies import RebalanceContext, Strategy, build_strategy
 from mfin.paths import CONFIG_DIR, ROOT
@@ -40,7 +43,8 @@ class BacktestConfig:
     data_end: str = "2026-01-01"  # yfinance의 end는 그 날을 포함하지 않는다
     start: str = "2021-01-01"
     end: str = "2025-12-31"
-    rebalance: str = "monthly"
+    rebalance: str = "monthly"  # "monthly" | "weekly"
+    rebalance_threshold: float = 0.0  # > 0이면 목표와의 비중 차이가 모두 이 값 이하일 때 거래하지 않음
     window: int = 252
     cost_bps: float = 5.0
     initial_nav: float = 1_000_000.0
@@ -50,7 +54,8 @@ class BacktestConfig:
                                                           "merton_hist", "proposed"])
     est_cfg: EstimatorConfig = field(default_factory=EstimatorConfig)
     exec_cfg: ExecutionConfig = field(default_factory=ExecutionConfig)
-    execution_enabled: bool = True
+    execution_enabled: bool = True  # Merton 전략이 추천 엔진의 체결 스케줄을 진단값으로 기록
+    execution_mode: str = "ac"  # 비용 모형의 체결 방식: "none" | "immediate" | "twap" | "ac"
     out_dir: Path = ROOT / "results" / "backtest" / "main"
 
     @classmethod
@@ -62,7 +67,7 @@ class BacktestConfig:
         ex, out = raw.get("execution", {}), raw.get("output", {})
         est_keys = EstimatorConfig.__dataclass_fields__.keys()
         est = EstimatorConfig(**{k: v for k, v in model.items() if k in est_keys})
-        exe = ExecutionConfig(**{k: v for k, v in ex.items() if k != "enabled"})
+        exe = ExecutionConfig(**{k: v for k, v in ex.items() if k not in ("enabled", "mode")})
         out_dir = Path(out.get("dir", "results/backtest"))
         if not out_dir.is_absolute():
             out_dir = ROOT / out_dir
@@ -74,6 +79,7 @@ class BacktestConfig:
             "start": bt.get("start", "2021-01-01"),
             "end": bt.get("end", "2025-12-31"),
             "rebalance": bt.get("rebalance", "monthly"),
+            "rebalance_threshold": float(bt.get("rebalance_threshold", 0.0)),
             "window": int(bt.get("window", est.window)),
             "cost_bps": float(bt.get("cost_bps", 5.0)),
             "initial_nav": float(bt.get("initial_nav", 1e6)),
@@ -82,6 +88,7 @@ class BacktestConfig:
             "est_cfg": est,
             "exec_cfg": exe,
             "execution_enabled": bool(ex.get("enabled", True)),
+            "execution_mode": str(ex.get("mode", "ac")),
             "out_dir": out_dir / path.stem,
         }
         if "strategies" in bt:
@@ -109,20 +116,12 @@ class StrategyResult:
     turnover: pd.Series  # 리밸런싱일별 sum |거래액| / NAV
     costs: pd.Series  # 리밸런싱일별 비용 ($)
     diagnostics: pd.DataFrame
+    cost_detail: pd.DataFrame = field(default_factory=pd.DataFrame)  # 거래별 비례비용·충격비용 내역
 
 
-class CostModel(Protocol):
-    def __call__(self, trade_notional: np.ndarray, ctx: RebalanceContext) -> float: ...
-
-
-@dataclass
-class ProportionalCost:
-    """비례비용 bps x sum |거래액|. (14주차: Almgren–Chriss 충격비용 모형을 같은 자리에 붙인다.)"""
-
-    bps: float
-
-    def __call__(self, trade_notional: np.ndarray, ctx: RebalanceContext) -> float:
-        return self.bps * 1e-4 * float(np.abs(trade_notional).sum())
+def make_cost_model(cfg: BacktestConfig) -> CostModel:
+    """설정의 체결 방식으로 비용 모형을 만든다 (전략마다 새로 만들어 내역을 따로 쌓는다)."""
+    return ExecutionCost(cfg.cost_bps, cfg.execution_mode, cfg.gamma, cfg.exec_cfg)
 
 
 def load_data(cfg: BacktestConfig) -> BacktestData:
@@ -138,11 +137,16 @@ def load_data(cfg: BacktestConfig) -> BacktestData:
     return BacktestData(prices, rf, vix, volume)
 
 
-def rebalance_dates(index: pd.DatetimeIndex, start, end) -> pd.DatetimeIndex:
-    """[start, end] 안에서 매월 첫 거래일."""
+REBALANCE_PERIODS = {"monthly": "M", "weekly": "W"}
+
+
+def rebalance_dates(index: pd.DatetimeIndex, start, end, freq: str = "monthly") -> pd.DatetimeIndex:
+    """[start, end] 안에서 매월(또는 매주) 첫 거래일."""
+    if freq not in REBALANCE_PERIODS:
+        raise ValueError(f"unknown rebalance frequency {freq!r}; choose from {sorted(REBALANCE_PERIODS)}")
     idx = index[(index >= pd.Timestamp(start)) & (index <= pd.Timestamp(end))]
     s = pd.Series(idx, index=idx)
-    return pd.DatetimeIndex(s.groupby(idx.to_period("M")).first().to_numpy())
+    return pd.DatetimeIndex(s.groupby(idx.to_period(REBALANCE_PERIODS[freq])).first().to_numpy())
 
 
 def run_strategy(strategy: Strategy, data: BacktestData, cfg: BacktestConfig, cost_model: CostModel) -> StrategyResult:
@@ -151,7 +155,7 @@ def run_strategy(strategy: Strategy, data: BacktestData, cfg: BacktestConfig, co
     dates = prices.index
     P = prices.to_numpy(dtype=float)
     rf = data.rf.reindex(dates).fillna(0.0).to_numpy()
-    rebal = rebalance_dates(dates, cfg.start, cfg.end)
+    rebal = rebalance_dates(dates, cfg.start, cfg.end, cfg.rebalance)
     if len(rebal) == 0:
         raise ValueError("no rebalance dates inside the backtest window")
     pos = {d: i for i, d in enumerate(dates)}
@@ -191,6 +195,16 @@ def run_strategy(strategy: Strategy, data: BacktestData, cfg: BacktestConfig, co
             w = np.asarray(strategy.weights(ctx), dtype=float)
             if w.shape != (n,) or np.any(w < -1e-12) or w.sum() > 1 + 1e-9:
                 raise ValueError(f"{strategy.name}: invalid weights {w}")
+            cur = ctx.current_weights
+            if cfg.rebalance_threshold > 0 and np.max(np.abs(w - cur)) <= cfg.rebalance_threshold:
+                # 목표와의 차이가 임계치 이하: 거래하지 않고 표류한 비중을 그대로 둔다
+                w_rows.append(np.append(cur, 1 - cur.sum()))
+                w_idx.append(dates[i])
+                turns.append(0.0)
+                costs.append(0.0)
+                nav_net.append(nav)
+                nav_gross.append(navg)
+                continue
             trade = w * nav - h
             cost = cost_model(trade, ctx)
             # 비용을 낸 뒤의 NAV로 목표 비중을 맞춘다 (현금이 음수가 되지 않게)
@@ -214,15 +228,17 @@ def run_strategy(strategy: Strategy, data: BacktestData, cfg: BacktestConfig, co
         turnover=pd.Series(turns, index=w_idx),
         costs=pd.Series(costs, index=w_idx),
         diagnostics=pd.DataFrame(strategy.diagnostics),
+        cost_detail=pd.DataFrame(getattr(cost_model, "records", [])),
     )
 
 
-def run_backtest(cfg: BacktestConfig, data: BacktestData | None = None) -> dict[str, StrategyResult]:
+def run_backtest(cfg: BacktestConfig, data: BacktestData | None = None, verbose: bool = True) -> dict[str, StrategyResult]:
     data = data or load_data(cfg)
     out = {}
     for name in cfg.strategies:
-        print(f"=== {name} ===", flush=True)
-        out[name] = run_strategy(build_strategy(name, cfg), data, cfg, ProportionalCost(cfg.cost_bps))
+        if verbose:
+            print(f"=== {name} ===", flush=True)
+        out[name] = run_strategy(build_strategy(name, cfg), data, cfg, make_cost_model(cfg))
     return out
 
 
@@ -233,10 +249,15 @@ def metrics_table(results: dict[str, StrategyResult], data: BacktestData) -> pd.
         dt = pd.Series(np.r_[0.0, np.diff(idx.values).astype("timedelta64[D]").astype(float)], index=idx)
         rf_daily = np.expm1(data.rf.reindex(idx).fillna(0.0).shift(1).fillna(0.0) * dt / 365.0)
         rows[name] = performance_table(res.nav_net, res.nav_gross, rf_daily, res.turnover, res.costs)
+        d = res.cost_detail
+        # 충격비용은 total_cost에 포함된 금액, 가격위험(phi x 분산)은 비용이 아니라 기록용이다
+        rows[name]["impact_cost"] = float(d["impact"].sum()) if "impact" in d else 0.0
+        rows[name]["risk_penalty"] = float(d["risk_penalty"].sum()) if "risk_penalty" in d else 0.0
     return pd.DataFrame(rows).T
 
 
-def save_results(results: dict[str, StrategyResult], table: pd.DataFrame, out: Path) -> None:
+def save_results(results: dict[str, StrategyResult], table: pd.DataFrame, out: Path,
+                 rebalance: str = "monthly") -> None:
     from mfin.experiments import _plot
 
     out.mkdir(parents=True, exist_ok=True)
@@ -247,6 +268,8 @@ def save_results(results: dict[str, StrategyResult], table: pd.DataFrame, out: P
         res.weights.to_csv(out / f"weights_{name}.csv")
         if not res.diagnostics.empty:
             res.diagnostics.to_csv(out / f"diagnostics_{name}.csv", index=False)
+        if not res.cost_detail.empty:
+            res.cost_detail.to_csv(out / f"costs_{name}.csv", index=False)
 
     _plot.setup()
     import matplotlib.pyplot as plt
@@ -264,7 +287,7 @@ def save_results(results: dict[str, StrategyResult], table: pd.DataFrame, out: P
     if navs.max().max() / navs.iloc[0].min() > 4:
         ax.yaxis.set_minor_formatter(NullFormatter())
     ax.set_ylabel("growth of $1 (log scale)")
-    ax.set_title("Net asset value, monthly rebalancing")
+    ax.set_title(f"Net asset value, {rebalance} rebalancing")
     ax.legend()
     _plot.save(fig, out / "nav.png")
 
@@ -305,12 +328,14 @@ def main() -> None:
     data = load_data(cfg)
     results = run_backtest(cfg, data)
     table = metrics_table(results, data)
-    save_results(results, table, out)
+    save_results(results, table, out, cfg.rebalance)
     pd.set_option("display.width", 160)
     fmt = table.copy()
     for c in ["cagr", "ann_vol", "mdd", "cost_drag"]:
         fmt[c] = (100 * fmt[c]).round(2)
-    print("\n(percent: cagr, ann_vol, mdd, cost_drag)")
+    print(f"\nexecution cost model: {cfg.execution_mode}, {cfg.cost_bps:g} bp proportional, "
+          f"AUM ${cfg.initial_nav:,.0f}, {cfg.rebalance} rebalancing")
+    print("(percent: cagr, ann_vol, mdd, cost_drag)")
     print(fmt.drop(columns=["total_cost", "final_nav"]).round(3).to_string())
     for name, res in results.items():
         d = res.diagnostics

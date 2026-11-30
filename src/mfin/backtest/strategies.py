@@ -7,6 +7,7 @@
     markowitz      표본 평균·공분산의 long-only 평균-분산 (같은 QP)
     merton_hist    Merton 엔진 + 과거(EWMA) 변동성
     proposed       Merton 엔진 + 내재(VIX 기간구조) 선도변동성  (= 추천 엔진 C)
+    *_neural       위 두 Merton 전략의 비중 계산만 PI-DeepONet으로 바꾼 연구 비교용 (solver="neural")
 
 merton_hist와 proposed는 기대수익 모형이 같고 변동성 입력만 다르다(ablation 쌍).
 """
@@ -120,7 +121,8 @@ class MertonStrategy:
                 "lw_delta": state.diagnostics["lw_delta"],
                 "cash": 1 - pi.sum(),
                 "budget_active": rec.qp.budget_active,
-                "kkt_max": max(rec.qp.kkt.values()),
+                "kkt_max": max(rec.qp.kkt.values(), default=np.nan),  # neural 경로는 KKT를 계산하지 않는다
+                "solver": rec.solver,
                 "impact_cost": sch.impact_cost if sch is not None else np.nan,
                 "risk_penalty": sch.risk_penalty if sch is not None else np.nan,
                 "solver_ms": rec.seconds * 1e3,
@@ -141,6 +143,11 @@ def build_strategy(name: str, cfg) -> Strategy:
                                               cfg.est_cfg, exec_cfg=exec_cfg),
         "proposed": lambda: MertonStrategy("proposed", cfg.gamma, cfg.benchmark, cfg.horizon, "vix",
                                            cfg.est_cfg, exec_cfg=exec_cfg),
+        # 연구 비교용: 같은 상태 추정에 비중만 PI-DeepONet으로 (학습된 모델 필요)
+        "merton_hist_neural": lambda: MertonStrategy("merton_hist_neural", cfg.gamma, cfg.benchmark, cfg.horizon,
+                                                     "ewma", cfg.est_cfg, solver="neural", exec_cfg=exec_cfg),
+        "proposed_neural": lambda: MertonStrategy("proposed_neural", cfg.gamma, cfg.benchmark, cfg.horizon, "vix",
+                                                  cfg.est_cfg, solver="neural", exec_cfg=exec_cfg),
     }
     if name not in factories:
         raise ValueError(f"unknown strategy {name!r}; choose from {sorted(factories)}")

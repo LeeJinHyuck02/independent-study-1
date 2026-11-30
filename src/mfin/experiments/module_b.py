@@ -1,4 +1,4 @@
-"""모듈 B 실험: Riccati 차원 확장, FDM 수렴, Merton 위험회피 비교, PINN 차원 확장.
+"""모듈 B 실험: Riccati 차원 확장, FDM 수렴, Merton 위험회피 비교, PINN 차원 확장, PI-DeepONet.
 
     python -m mfin.experiments.module_b --riccati      # n = 1..10, ODE vs 닫힌 해 (오차, 시간)
     python -m mfin.experiments.module_b --fdm          # n = 1, 2 격자 수렴표 + Richardson
@@ -7,8 +7,10 @@
     python -m mfin.experiments.module_b --pinn         # n = 1, 2, 3, 5, 10 PINN vs Riccati (CPU 약 1시간)
     python -m mfin.experiments.module_b --pinn --fast  # 반복 수를 줄인 빠른 확인
     python -m mfin.experiments.module_b --pinn --gate linear --seeds 1   # 기준해 없는 형태 (ablation)
+    python -m mfin.experiments.module_b --deeponet     # B1 PI-DeepONet 학습(없으면)·평가·백테스트 비교
+    python -m mfin.experiments.module_b --deeponet --retrain   # 저장된 모델이 있어도 다시 학습
 
-결과: results/module_b/ 에 CSV와 PNG.
+결과: results/module_b/ 에 CSV와 PNG. DeepONet 가중치는 deeponet_model.pt (추천 엔진 solver="neural"이 읽는다).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from mfin.engine.fdm_hjb import FDMConfig, richardson, solve_ac_fdm
+from mfin.engine.merton import period_inputs, solve_mv_qp
 from mfin.engine.riccati_ac import (
     ACProblem,
     rate_closed_form,
@@ -358,6 +361,264 @@ def run_merton(out: Path, asof: str = "2025-12-31") -> pd.DataFrame:
     return df
 
 
+# ------------------------------------------------------------------------------- PI-DeepONet (B1)
+
+DEEPONET_GAMMAS = (2.0, 5.0, 10.0)
+DEEPONET_TIMES = (0.0, 1 / 12, 0.5)
+DEEPONET_STEPS = 20_000  # Adam (매 단계 새 표본 1024개)
+# L-BFGS 미세조정(고정 표본 16,384개)은 학습 표본에 과적합해 검증 오차가 오히려 커졌다(0.094 -> 0.098). 쓰지 않는다
+DEEPONET_LBFGS = 0
+
+
+def _backtest_setup():
+    from mfin.backtest.rolling import BacktestConfig, load_data
+    from mfin.paths import CONFIG_DIR
+
+    cfg = BacktestConfig.from_toml(CONFIG_DIR / "main.toml")
+    return cfg, load_data(cfg)
+
+
+def deeponet_real_states(solver, cfg=None, data=None, gammas=DEEPONET_GAMMAS, horizon: float = 1 / 12,
+                         start: str = "2021-01-01", end: str = "2025-12-31") -> pd.DataFrame:
+    """표본외(2021-2025) 월초 실제 상태에서 서비스 경로(구간 정책)를 엔진 구간 QP와 비교한다.
+
+    효용 손실은 구간 목적함수 m_bar^T pi - gamma/2 pi^T Sigma_bar pi의 차이(연 bp)다.
+    """
+    from mfin.deeponet.function_sampler import market_states
+
+    if cfg is None or data is None:
+        cfg, data = _backtest_setup()
+    coeffs, info = market_states(data, cfg, start, end)
+    rows = []
+    for c, (_, row) in zip(coeffs, info.iterrows()):
+        m, S = period_inputs(c, 0.0, horizon)
+        for g in gammas:
+            t0 = time.perf_counter()
+            qp = solve_mv_qp(m, S, g)
+            t_qp = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            pi = solver.interval_policy(c, g, horizon)
+            t_nn = time.perf_counter() - t0
+            ood = pi is None
+            pi = qp.pi if ood else pi
+            obj = lambda p: float(m @ p - 0.5 * g * p @ S @ p)  # noqa: E731
+            vol = lambda p: float(np.sqrt(p @ S @ p))  # noqa: E731
+            rows.append({"date": row["date"], "source": row["source"], "gamma": g,
+                         "l1": float(np.abs(pi - qp.pi).sum()), "util_loss_bp": 1e4 * (obj(qp.pi) - obj(pi)),
+                         "cash_qp": 1 - qp.pi.sum(), "cash_nn": 1 - pi.sum(),
+                         "cash_err": abs(qp.pi.sum() - pi.sum()), "vol_err": abs(vol(qp.pi) - vol(pi)),
+                         "ood": int(ood), "qp_ms": 1e3 * t_qp, "nn_ms": 1e3 * t_nn})
+    return pd.DataFrame(rows)
+
+
+def deeponet_operator_real(model, cfg, data, gammas=DEEPONET_GAMMAS, times=DEEPONET_TIMES) -> pd.DataFrame:
+    """2021-2025 실제 상태(센서 투영)에서 연산자 G(u)(t)를 여러 시점에 엔진 순간 정책과 비교한다."""
+    from mfin.deeponet import network_policies, qp_policies
+    from mfin.deeponet.function_sampler import FunctionBatch, project_to_sensors, market_states
+    from mfin.deeponet.merton_hjb import utility_loss_bp
+
+    coeffs, info = market_states(data, cfg, "2021-01-01", "2025-12-31")
+    base = FunctionBatch.concat([project_to_sensors(c) for c in coeffs])
+    rows = []
+    for g in gammas:
+        b = base.with_gamma(g)
+        for t in times:
+            pi_hat, pi_star = network_policies(model, b, t), qp_policies(b, t)
+            l1 = np.abs(pi_hat - pi_star).sum(1)
+            ul = utility_loss_bp(b, t, pi_hat, pi_star)
+            rows.append({"gamma": g, "t": t, "n": len(b), "l1_mean": l1.mean(), "l1_p95": np.quantile(l1, 0.95),
+                         "l1_max": l1.max(), "util_loss_bp_mean": ul.mean(), "util_loss_bp_max": ul.max()})
+    return pd.DataFrame(rows)
+
+
+def _deeponet_synthetic(model, sampler, size: int = 2000, n_value: int = 300, seed: int = 999) -> dict:
+    """학습 분포에서 새로 뽑은 함수(같은 분포, 다른 난수)로 정책·가치 오차."""
+    from mfin.deeponet import exact_phi0, network_phi0, network_policies, qp_policies
+    from mfin.deeponet.merton_hjb import sample_times, utility_loss_bp
+
+    rng = np.random.default_rng(seed)
+    b = sampler.sample(size, rng)
+    t = sample_times(size, model.cfg.T, 0.25, rng)
+    pi_hat, pi_star = network_policies(model, b, t), qp_policies(b, t)
+    l1 = np.abs(pi_hat - pi_star).sum(1)
+    ul = utility_loss_bp(b, t, pi_hat, pi_star)
+    cash_err = np.abs(pi_hat.sum(1) - pi_star.sum(1))
+    v = b.take(np.arange(n_value))
+    phi_err = np.abs(network_phi0(model, v) - exact_phi0(v, model.cfg.T))
+    return {"n": size, "l1_mean": l1.mean(), "l1_median": np.median(l1), "l1_p95": np.quantile(l1, 0.95),
+            "l1_max": l1.max(), "share_l1_below_1e-2": float((l1 < 1e-2).mean()),
+            "cash_err_mean": cash_err.mean(), "cash_err_p95": np.quantile(cash_err, 0.95),
+            "util_loss_bp_mean": ul.mean(), "util_loss_bp_p95": np.quantile(ul, 0.95),
+            "phi0_abs_err_mean": phi_err.mean(), "phi0_abs_err_max": phi_err.max()}
+
+
+def _deeponet_timing(solver, coeffs, gamma: float = 5.0, horizon: float = 1 / 12, batch: int = 1000) -> dict:
+    """한 건씩 계산한 시간(QP, DeepONet)과 DeepONet 배치 추론의 건당 시간."""
+    import torch
+
+    from mfin.deeponet import interval_input
+    from mfin.deeponet.function_sampler import FunctionBatch
+    from mfin.pinn.core import DTYPE
+
+    cs = (coeffs * (batch // len(coeffs) + 1))[:batch]
+    t0 = time.perf_counter()
+    for c in cs:
+        m, S = period_inputs(c, 0.0, horizon)
+        solve_mv_qp(m, S, gamma)
+    qp = (time.perf_counter() - t0) / batch
+    t0 = time.perf_counter()
+    for c in cs[:200]:
+        solver.interval_policy(c, gamma, horizon)
+    single = (time.perf_counter() - t0) / 200
+    fb = FunctionBatch.concat([interval_input(c, gamma, horizon) for c in cs])
+    raw = torch.as_tensor(fb.branch(), dtype=DTYPE)
+    tt = torch.zeros(batch, 1, dtype=DTYPE)
+    with torch.no_grad():
+        solver.model.policy(raw, tt)
+        t0 = time.perf_counter()
+        solver.model.policy(raw, tt)
+        batched = (time.perf_counter() - t0) / batch
+    return {"qp_ms": 1e3 * qp, "deeponet_single_ms": 1e3 * single, "deeponet_batched_ms": 1e3 * batched}
+
+
+def _deeponet_backtest(cfg, data, out: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """엔진 대 DeepONet: 같은 상태 추정에 비중 계산만 바꾼 백테스트."""
+    from dataclasses import replace
+
+    from mfin.backtest.rolling import metrics_table, run_backtest
+
+    pairs = [("merton_hist", "merton_hist_neural"), ("proposed", "proposed_neural")]
+    bcfg = replace(cfg, strategies=[s for p in pairs for s in p])
+    res = run_backtest(bcfg, data, verbose=False)
+    table = metrics_table(res, data)
+    rows = []
+    for eng, nn in pairs:
+        we, wn = res[eng].weights, res[nn].weights
+        l1 = (we - wn).abs().drop(columns=["CASH"]).sum(axis=1)
+        solver = res[nn].diagnostics["solver"]
+        rows.append({"pair": f"{eng} vs {nn}", "rebalances": len(l1), "weight_l1_mean": l1.mean(),
+                     "weight_l1_max": l1.max(), "fallbacks": int((solver != "neural").sum()),
+                     "sharpe_engine": table.loc[eng, "sharpe"], "sharpe_neural": table.loc[nn, "sharpe"],
+                     "cagr_engine": table.loc[eng, "cagr"], "cagr_neural": table.loc[nn, "cagr"]})
+    navs = pd.DataFrame({k: v.nav_net for k, v in res.items()})
+    navs.to_csv(out / "deeponet_backtest_nav.csv", index_label="date")
+    table.to_csv(out / "deeponet_backtest_metrics.csv", index_label="strategy")
+
+    _plot.setup()
+    import matplotlib.pyplot as plt
+
+    # 색은 메인 백테스트와 같은 전략 색(merton_hist 4번째, proposed 5번째), DeepONet은 같은 색 점선
+    colors = {"merton_hist": (_plot.SERIES[3], _plot.MARKERS[3]), "proposed": (_plot.SERIES[4], _plot.MARKERS[4])}
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    every = max(1, len(navs) // 20)
+    for eng, nn in pairs:
+        c, mk = colors[eng]
+        ax.plot(navs.index, navs[eng] / navs[eng].iloc[0], color=c, marker=mk, markevery=every, label=f"{eng} (QP)")
+        ax.plot(navs.index, navs[nn] / navs[nn].iloc[0], color=c, linestyle="--", linewidth=1.5,
+                label=f"{eng} (DeepONet)")
+    ax.set_ylabel("growth of $1")
+    ax.set_title("Engine QP vs PI-DeepONet weights (same estimates, monthly, AC costs)")
+    ax.legend()
+    _plot.save(fig, out / "deeponet_backtest.png")
+    return table, pd.DataFrame(rows)
+
+
+def _plot_deeponet_training(hist: pd.DataFrame, path: Path) -> None:
+    _plot.setup()
+    import matplotlib.pyplot as plt
+
+    h = hist.reset_index(drop=True)
+    adam = h["phase"] == "adam"
+    last = float(h.loc[adam, "step"].max())
+    # L-BFGS 기록은 마지막 Adam 단계 뒤에 평가 횟수만큼 이어 붙인다
+    x = np.where(adam, h["step"], last + h["step"]).astype(float)
+    has_lbfgs = bool((~adam).any())
+    every = max(1, len(h) // 6)
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
+    ax = axes[0]
+    ax.plot(x, h["val_l1_mean"], color=_plot.SERIES[0], marker=_plot.MARKERS[0], markevery=every, label="mean")
+    ax.plot(x, h["val_l1_p95"], color=_plot.SERIES[1], marker=_plot.MARKERS[1], markevery=every,
+            label="95th percentile")
+    ax.set_yscale("log")
+    ax.set_ylabel("weight error  sum |pi - pi*|")
+    ax.set_title("Validation weight L1 error")
+    ax.legend()
+    ax = axes[1]
+    ax.plot(x, h["val_util_loss_bp"], color=_plot.SERIES[0], marker=_plot.MARKERS[0], markevery=every)
+    ax.set_yscale("log")
+    ax.set_ylabel("bp per year")
+    ax.set_title("Validation utility loss  H(pi*) - H(pi)")
+    for a in axes:
+        if has_lbfgs:
+            a.axvline(last, color=_plot.TEXT_2, linewidth=1, linestyle=":")
+        a.set_xlabel("Adam step" + (" (L-BFGS evaluations after the dotted line)" if has_lbfgs else ""))
+    _plot.save(fig, path)
+
+
+def run_deeponet(out: Path, retrain: bool = False, fast: bool = False) -> dict:
+    from mfin.deeponet import (
+        DEFAULT_MODEL_PATH,
+        FunctionSampler,
+        NeuralMertonSolver,
+        TrainSettings,
+        empirical_states,
+        save_model,
+        train_deeponet,
+    )
+    from mfin.deeponet.function_sampler import market_states
+
+    cfg, data = _backtest_setup()
+    emp, info = empirical_states(data, cfg)  # 2006-2020 (누수 방지)
+    sampler = FunctionSampler(emp)
+    print(f"training distribution: {len(emp)} market states {info['date'].min():%Y-%m} to {info['date'].max():%Y-%m}",
+          flush=True)
+    model_path = DEFAULT_MODEL_PATH if out == DEFAULT_MODEL_PATH.parent else out / DEFAULT_MODEL_PATH.name
+    if retrain or not model_path.exists():
+        settings = (TrainSettings(steps=2000, lbfgs_iters=0, log_every=250) if fast
+                    else TrainSettings(steps=DEEPONET_STEPS, lbfgs_iters=DEEPONET_LBFGS, log_every=1000))
+        model, hist = train_deeponet(sampler, settings=settings)
+        save_model(model, sampler, settings, model_path, n_states=len(emp))
+        pd.DataFrame(hist).to_csv(out / "deeponet_history.csv", index=False)
+    solver = NeuralMertonSolver.load(model_path)
+    if (out / "deeponet_history.csv").exists():
+        _plot_deeponet_training(pd.read_csv(out / "deeponet_history.csv"), out / "deeponet_training.png")
+
+    print("\n--- synthetic test functions (training distribution, new draws) ---", flush=True)
+    syn = _deeponet_synthetic(solver.model, sampler)
+    print("  ".join(f"{k}={v:.4g}" for k, v in syn.items()), flush=True)
+
+    print("\n--- 2021-2025 market states: operator G(u)(t) vs instantaneous QP ---", flush=True)
+    op = deeponet_operator_real(solver.model, cfg, data)
+    op.to_csv(out / "deeponet_operator_real.csv", index=False)
+    print(op.round(4).to_string(index=False), flush=True)
+
+    print("\n--- 2021-2025 market states: service path (1-month interval policy) vs engine QP ---", flush=True)
+    real = deeponet_real_states(solver, cfg, data)
+    real.to_csv(out / "deeponet_real.csv", index=False)
+    by = real.groupby("gamma").agg(l1_mean=("l1", "mean"), l1_max=("l1", "max"),
+                                   cash_err_mean=("cash_err", "mean"), vol_err_mean=("vol_err", "mean"),
+                                   util_loss_bp_mean=("util_loss_bp", "mean"), util_loss_bp_max=("util_loss_bp", "max"),
+                                   ood=("ood", "sum"))
+    print(by.round(4).to_string(), flush=True)
+
+    coeffs, _ = market_states(data, cfg, "2021-01-01", "2025-12-31")
+    timing = _deeponet_timing(solver, coeffs)
+    print("\ntiming per solve: " + "  ".join(f"{k}={v:.4f}" for k, v in timing.items()), flush=True)
+
+    print("\n--- backtest: engine QP vs DeepONet weights ---", flush=True)
+    _, bt = _deeponet_backtest(cfg, data, out)
+    print(bt.round(4).to_string(index=False), flush=True)
+
+    summary = {**{f"synthetic_{k}": v for k, v in syn.items()},
+               "real_l1_mean": real["l1"].mean(), "real_l1_max": real["l1"].max(),
+               "real_cash_err_mean": real["cash_err"].mean(), "real_vol_err_mean": real["vol_err"].mean(),
+               "real_util_loss_bp_mean": real["util_loss_bp"].mean(), "real_ood": int(real["ood"].sum()),
+               **timing}
+    pd.Series(summary).to_csv(out / "deeponet_summary.csv", header=["value"], index_label="metric")
+    bt.to_csv(out / "deeponet_backtest_pairs.csv", index=False)
+    return summary
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--riccati", action="store_true")
@@ -369,10 +630,12 @@ def main() -> None:
     ap.add_argument("--fast", action="store_true", help="fewer training iterations for --pinn")
     ap.add_argument("--gate", choices=["ref", "linear"], default="ref",
                     help="PINN terminal form: reference solution + correction (ref) or linear gate only")
+    ap.add_argument("--deeponet", action="store_true", help="B1 PI-DeepONet: train if needed, evaluate, backtest")
+    ap.add_argument("--retrain", action="store_true", help="retrain the DeepONet even if a saved model exists")
     ap.add_argument("--out", type=Path, default=RESULTS_DIR / "module_b")
     args = ap.parse_args()
-    if not (args.riccati or args.fdm or args.merton or args.pinn):
-        ap.error("choose at least one of --riccati, --fdm, --merton, --pinn")
+    if not (args.riccati or args.fdm or args.merton or args.pinn or args.deeponet):
+        ap.error("choose at least one of --riccati, --fdm, --merton, --pinn, --deeponet")
     args.out.mkdir(parents=True, exist_ok=True)
     if args.riccati:
         print("\n=== Riccati: ODE vs closed form ===", flush=True)
@@ -387,6 +650,9 @@ def main() -> None:
         print("\n=== PINN dimension scaling ===", flush=True)
         dims = [int(d) for d in args.dims.split(",") if d.strip()]
         run_pinn(args.out, dims, args.seeds, args.fast, args.gate)
+    if args.deeponet:
+        print("\n=== B1 PI-DeepONet ===", flush=True)
+        run_deeponet(args.out, args.retrain, args.fast)
     print(f"\nsaved to {args.out}", flush=True)
 
 

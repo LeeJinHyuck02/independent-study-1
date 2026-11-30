@@ -68,7 +68,7 @@ flowchart TD
 
     subgraph ModuleB ["4. 모듈 B: HJB 최적제어 (엔진 완료)"]
         U --> B_Engine["[엔진] B1 Merton 구간 QP<br/>B2 행렬 Riccati (+ FDM 교차검증)"]
-        U -.-> B_Neural["[연구] B2 PINN 차원 확장 (n≤10, 완료)<br/>B1 PI-DeepONet (13주차)"]
+        U -.-> B_Neural["[연구] B2 PINN 차원 확장 (n≤10, 완료)<br/>B1 PI-DeepONet (완료)"]
         B_Neural -. "벤치마크 비교" .-> B_Engine
         B_Engine --> TargetWeight["최적 목표 비중 π*<br/>+ 체결 스케줄 ν*(t)"]
     end
@@ -93,10 +93,10 @@ flowchart TD
 | **Step 1** | **모듈 A (변동성)** | 블랙-숄즈 역문제 (해석해 적합 vs 역방향 PINN) | ✅ 완료 | 특이점 분리(Bachelier) 적용 |
 | **Step 2** | **모듈 B 엔진** | Merton 해석해·제약 QP, 다자산 Almgren–Chriss Riccati, n=1·2 FDM 교차검증 | ✅ 완료 | 2026-11-15 |
 | **Step 2** | **모듈 B 연구 (B2)** | 다자산 Almgren–Chriss PINN 차원 확장(n=1→10), 기준해 ablation | ✅ 완료 | 2026-11-19, n=10까지 오차 0.25% 미만 |
-| **Step 2** | **모듈 B 연구 (B1)** | Merton PI-DeepONet | ⏳ 13주차 | `solver="neural"` 자리 마련됨 |
+| **Step 2** | **모듈 B 연구 (B1)** | Merton PI-DeepONet (CRRA 분리, 라벨 없는 HJB 학습), `solver="neural"` 연결, 엔진 대비 평가·백테스트 | ✅ 완료 | 2026-11-30. 효용 손실 연 3bp, 비중 L1 목표(1e-2)는 미달 |
 | **Step 3** | **모듈 C (추천 엔진)** | 상태 추정, 목표 비중, 위험 리포트, 체결 스케줄 | ✅ 1차 완료 | 실시간 CLI 포함 |
 | **Step 3** | **결과 확인 앱** | Streamlit 3탭: 오늘의 추천, 추천 근거, 백테스트 비교 | ✅ 1차 완료 | `python -m mfin.app` |
-| **Step 4** | **모듈 D (백테스트)** | 2021–2025 월간 rolling 백테스트, 5개 전략 비교 | ✅ 1차 완료 | ablation·AUM·AC 비용 차감은 14주차 |
+| **Step 4** | **모듈 D (백테스트)** | 2021–2025 rolling 백테스트, 5개 전략 비교, AC 충격비용 차감, ablation(γ·AUM×체결 방식·리밸런싱 주기) | ✅ 2차 완료 | 2026-11-30. 엔진 대 DeepONet 비교는 6절. 체결 Monte Carlo·Sharpe 부트스트랩은 남음 |
 | **Step 4** | **모듈 D (모의운용)** | Alpaca Paper 연동 | ⏳ 15주차 | |
 
 ---
@@ -161,10 +161,14 @@ project/
 │   │   ├── core.py               #   - MLP 아키텍처, Autograd 미분, Adam → L-BFGS 최적화
 │   │   ├── bs_inverse.py         #   - 블랙-숄즈 역방향 PINN (특이점 분리 기법 탑재)
 │   │   └── ac_multi.py           #   - B2: 다자산 Almgren–Chriss HJB PINN (차원 확장 실험)
+│   ├── deeponet/                 # [연구 모듈] B1: Merton HJB용 Physics-Informed DeepONet
+│   │   ├── function_sampler.py   #   - 입력 함수 u 표본기 (2020년 이전 시장 상태 기반, 누수 방지)
+│   │   ├── model.py              #   - DeepONet (정책·가치 헤드, 닫힌 형태 branch 특성)
+│   │   └── merton_hjb.py         #   - HJB 손실·학습, 엔진 기준해, solver="neural" 추론(분포 밖이면 QP 대체)
 │   └── experiments/              # [실험 및 시각화]
 │       ├── module_a.py           #   - 합성/실데이터 벤치마크 실험 및 표/그래프 생성
 │       ├── module_a_robustness.py #  - 잡음·smile에 대한 PINN 편향 진단 및 손실 가중치 실험
-│       └── module_b.py           #   - Riccati 차원 확장, FDM 수렴, Merton γ 비교, PINN 차원 확장
+│       └── module_b.py           #   - Riccati 차원 확장, FDM 수렴, Merton γ 비교, PINN 차원 확장, PI-DeepONet
 ├── .github/workflows/snapshot.yml # 옵션체인 스냅샷 예약 수집 (GitHub Actions → data-snapshots 브랜치)
 ├── configs/main.toml             # 백테스트 설정 (유니버스, 기간, γ, 비용, 체결)
 ├── .streamlit/config.toml        # 앱 설정 (localhost 전용, 사용 통계 끔)
@@ -264,7 +268,9 @@ python -m mfin.backtest.rolling --config configs/main.toml
 python -m mfin.backtest.rolling --config configs/main.toml --strategies equal_weight,proposed
 ```
 
-2026-11-15 실행 결과는 아래와 같습니다. 조건은 γ=5, 비용 5bp, $1M입니다.
+거래비용은 비례비용 5bp에 **체결 방식별 기대 일시충격비용**(다자산 Almgren–Chriss, [costs.py](src/mfin/backtest/costs.py))을 더해 NAV에서 뺍니다. 체결 방식은 `[execution] mode`로 고르며 기본값은 `ac`(AC 최적 스케줄)입니다. 그 밖에 `none`(비례비용만), `immediate`(30분 한 구간에 전량), `twap`이 있습니다. 거래별 비용 내역은 `costs_<전략>.csv`에 남습니다. 리밸런싱은 `[backtest] rebalance = "monthly" | "weekly"`, 임계치 밴드는 `rebalance_threshold`로 바꿉니다.
+
+아래는 2026-11-30 실행 결과입니다(γ=5, 비용 5bp + AC 충격, $1M). $1M에서는 AC 충격비용이 연 0.3bp 미만이라 11-15 결과(비례비용만)와 표시 자리수까지 같습니다.
 
 | 전략 | CAGR | 연변동성 | Sharpe | MDD | 연 회전율 |
 |---|---:|---:|---:|---:|---:|
@@ -277,6 +283,26 @@ python -m mfin.backtest.rolling --config configs/main.toml --strategies equal_we
 - proposed는 평균 63%를 현금으로 들고 갑니다. merton_hist는 44%입니다.
 - 원인은 VIX에 분산위험프리미엄이 들어 있다는 점입니다. 1개월 선도변동성이 평균 19.4%로, 실현변동성 기반 EWMA의 16.1%보다 높습니다.
 - 두 전략은 기대수익 모형이 같고 변동성 입력만 다르므로, 이 차이가 곧 변동성 입력의 효과입니다(ablation).
+
+#### Ablation: γ, 운용자산 × 체결 방식, 리밸런싱 주기
+기준 설정(위 표)에서 한 축씩 바꿔 전략 다섯 개를 모두 다시 돌립니다. 16개 시나리오, 약 1.5분 걸립니다.
+```powershell
+python -m mfin.backtest.ablation --config configs/main.toml
+# 결과: results/backtest/ablation/ summary.csv, gamma.csv/png, cost_aum.csv/png, rebalance.csv
+```
+
+- **γ ∈ {2, 5, 10}**: 모든 γ에서 proposed의 Sharpe(0.57 / 0.65 / 0.65)가 merton_hist(0.79 / 0.92 / 0.91)보다 낮습니다. 따라서 내재변동성 입력의 열세는 γ 선택 탓이 아닙니다. 1/N(0.86)을 Sharpe로 넘는 것은 merton_hist(γ ≥ 5)뿐입니다.
+- **운용자산 × 체결 방식** (연간 비용손실, bp):
+
+  | 전략 | 운용자산 | none | immediate | twap | ac |
+  |---|---|---:|---:|---:|---:|
+  | proposed | $1M | 11.7 | 11.8 | 11.7 | 11.7 |
+  | proposed | $100M | 11.7 | 17.9 | 12.2 | 12.3 |
+  | markowitz | $1M | 32.5 | 33.2 | 32.5 | 32.7 |
+  | markowitz | $100M | 32.5 | 100.9 | 37.8 | 38.0 |
+
+  충격비용은 거래액의 제곱에 비례해 운용자산이 클수록 커집니다. 30분 안에 몰아 체결하면 $100M Markowitz의 비용손실이 하루에 나눠 체결할 때의 2.7배입니다. AC는 TWAP보다 기대 충격비용이 조금 크고 그 대신 체결 중 가격위험이 작습니다(평균–분산 최적).
+- **리밸런싱 주기**: 주간 리밸런싱은 Merton 전략의 회전율과 비용을 2.5–4.5배로 늘리고 Sharpe를 낮춥니다(merton_hist 0.92 → 0.72, proposed 0.65 → 0.52). 2%p 밴드는 Merton 전략에서는 거의 걸리지 않습니다. 주간 목표 비중 변화가 대개 2%p를 넘기 때문입니다(proposed 회전율 9.87 → 9.81). 밴드 효과는 1/N에서만 보입니다(회전율 0.99 → 0.40).
 
 ### 5. 오늘 기준 추천 (모듈 C)
 ```powershell
@@ -296,6 +322,12 @@ python -m mfin.experiments.module_b --pinn
 python -m mfin.experiments.module_b --pinn --fast --seeds 1          # 반복 수를 줄인 빠른 확인 (약 3분)
 python -m mfin.experiments.module_b --pinn --gate linear --seeds 1   # 기준해 없는 형태 ablation (약 25분)
 # 결과: pinn_scaling.csv/png, pinn_trajectory.png, pinn_history.csv (ablation은 _linear 접미사)
+
+# [연구] B1 PI-DeepONet: 학습(약 20분, 저장된 모델이 있으면 건너뜀)·평가·백테스트 비교
+python -m mfin.experiments.module_b --deeponet
+python -m mfin.experiments.module_b --deeponet --retrain   # 다시 학습
+# 결과: deeponet_model.pt(추천 엔진 solver="neural"이 읽음), deeponet_summary.csv, deeponet_real.csv,
+#       deeponet_operator_real.csv, deeponet_training.png, deeponet_backtest.png, deeponet_backtest_*.csv
 ```
 
 **B2 PINN 결과** (2026-11-19, Riccati 닫힌 해 대비 상대 L2 오차, seed 3개 중앙값. 통과 기준은 ν·h(0) 모두 1% 미만)
@@ -316,6 +348,38 @@ python -m mfin.experiments.module_b --pinn --gate linear --seeds 1   # 기준해
 - FDM의 궤적 오차(n=1에서 20%, CSV `traj_err`)는 1차 풍상 스킴의 성질입니다. 원점 근처 기울기에 격자 간격 수준의 치우침이 남아, 크기가 격자 1–2칸인 작은 주문에서 상대오차가 커집니다(N=201: q=0.01에서 정책 오차 82%, q=0.2에서 4%).
 
 ![B2 PINN 차원 확장](results/module_b/pinn_scaling.png)
+
+**B1 PI-DeepONet 결과** (2026-11-30)
+
+방법은 다음과 같습니다.
+- CRRA 동차성으로 V = e^{(1−γ)x}/(1−γ)·exp((1−γ)φ(t;u))를 대입하면 HJB가 φ_t + r + max_π H(π;t) = 0이 되고 x가 사라집니다. 그래서 trunk 입력은 t 하나입니다.
+- 정책 헤드(softmax, 마지막 원소가 현금이라 제약이 자동으로 성립)는 해밀토니안 H = πᵀm − γ/2 πᵀΣπ를 최대화하고, 가치 헤드는 HJB 잔차로 학습합니다. QP 해(라벨)는 쓰지 않습니다.
+- branch 입력은 u의 센서 표현 38차원에 닫힌 형태 특성 20개를 더한 것입니다. 특성은 p_∞ = C⁻¹(μ_∞−r)/γ, p₀ = C⁻¹(μ₀−μ_∞)/γ, 1/σ_k²입니다.
+- 학습 입력 함수는 2006–2020년 월초 시장 상태 358개를 섞고 잡음을 더해 만듭니다.
+- 서비스 경로는 엔진과 같은 구간 평균 계수를 상수 함수로 넣고 t=0에서 평가합니다. 입력이 학습 분포 밖이면 QP로 대체합니다.
+
+| 평가 | 비중 L1 평균 (p95) | 현금 비중 오차 | 효용 손실 (연) |
+|---|---:|---:|---:|
+| 합성 함수 2,000개 (학습 분포, 새 난수) | 0.066 (0.18) | 2.2%p | 1.8 bp |
+| 2021–2025 실제 상태, 1개월 구간 정책, γ=2 | 0.119 (0.27) | 2.2%p | 4.5 bp |
+| 〃 γ=5 | 0.071 (0.17) | 2.7%p | 3.1 bp |
+| 〃 γ=10 | 0.039 (0.09) | 1.4%p | 2.0 bp |
+
+- **가치함수**: φ(0)의 절대오차 평균은 6.9×10⁻⁴입니다(연 성장률 단위).
+- **분포 밖 대체**: 2021–2025 상태의 6.7%(4개 날짜)가 학습 범위를 벗어나 QP로 대체됐습니다.
+- **추론 시간**: QP는 건당 0.62 ms입니다. DeepONet은 한 건씩이면 2.6 ms(입력 구성·분포 판정 포함)로 오히려 느리고, 1,000건을 배치로 처리하면 건당 0.024 ms로 QP의 1/26입니다.
+- **백테스트**: 같은 추정치에서 비중 계산만 바꿨고, 리밸런싱 60회입니다.
+  - merton_hist: Sharpe 0.921 → 0.906, CAGR 12.8% → 12.4%
+  - proposed: Sharpe 0.652 → 0.628, CAGR 7.7% → 7.5%
+  - 리밸런싱마다 비중 L1 평균은 각각 0.086, 0.047입니다.
+- **계획서의 비중 L1 < 1e-2 기준은 달성하지 못했습니다.** L1 < 1e-2인 합성 표본은 6%뿐입니다.
+  - 원인은 문제의 조건수입니다. 섹터 간 상관이 높아 C의 작은 고유값 방향(상관된 섹터끼리 맞바꾸는 방향)에서는 효용 손실이 ½γσ²λ_min‖δπ‖²로 작습니다. 그래서 학습 신호가 약하고, 같은 이유로 최적 비중 자체가 기대수익에 민감합니다.
+  - 그 결과 효용 기준으로는 최적에 가깝지만(연 2–5bp), 비중은 그 방향으로 흩어집니다.
+  - L-BFGS 미세조정은 고정 표본에 과적합해 오히려 나빠져서 쓰지 않습니다.
+  - 닫힌 형태 특성은 학습 분포 안에서는 차이가 없었지만, 2021–2025에서는 L1을 0.149에서 0.120으로 줄였습니다(각 2,500단계 비교).
+- 서비스 경로는 엔진 QP를 유지합니다.
+
+![B1 PI-DeepONet 백테스트](results/module_b/deeponet_backtest.png)
 
 ### 7. 결과 확인 앱 (Streamlit)
 추천 결과와 그 근거, 백테스트 결과를 브라우저에서 봅니다. 처음 한 번 `pip install -e ".[app]"`이 필요합니다.

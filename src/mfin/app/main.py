@@ -248,7 +248,8 @@ with tab_why:
                 })
                 kkt = pd.DataFrame({"조건": list(rec.qp.kkt), "최대 잔차": list(rec.qp.kkt.values())})
                 st.dataframe(kkt, hide_index=True, column_config={"최대 잔차": st.column_config.NumberColumn(format="%.1e")})
-        st.caption("solver: analytic (scipy NNLS + 예산 승수 탐색, KKT로 검증). 13주차에 PI-DeepONet(solver='neural')이 같은 자리에 들어갑니다.")
+        st.caption("solver: analytic (scipy NNLS + 예산 승수 탐색, KKT로 검증). 같은 구간 정책을 PI-DeepONet(solver='neural')으로 "
+                   "근사한 연구 비교는 `python -m mfin.experiments.module_b --deeponet`에 있습니다.")
 
 # ------------------------------------------------------------------------------ 백테스트
 

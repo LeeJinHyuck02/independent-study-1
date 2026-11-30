@@ -104,10 +104,29 @@ def test_recommend_without_volume_skips_schedule():
     assert rec.orders is not None and rec.schedule is None
 
 
-def test_recommend_solver_dispatch():
+def test_recommend_solver_dispatch(monkeypatch):
+    import mfin.deeponet
+
     st = make_state()
-    with pytest.raises(NotImplementedError):
-        recommend(st, 5.0, solver="neural")
+    exact = recommend(st, 5.0)
+    assert exact.solver == "analytic"
+
+    class Fake:
+        def __init__(self, out):
+            self.out = out
+
+        def interval_policy(self, coeffs, gamma, horizon):
+            return self.out
+
+    n = len(st.tickers)
+    monkeypatch.setattr(mfin.deeponet, "load_solver", lambda: Fake(np.full(n, 0.1)))
+    rec = recommend(st, 5.0, solver="neural")
+    assert rec.solver == "neural" and np.allclose(rec.qp.pi, 0.1) and rec.qp.kkt == {}
+    assert rec.weights["CASH"] == pytest.approx(1 - 0.1 * n)
+    # 분포 밖(None)이면 엔진 QP로 대체하고 그 사실을 남긴다
+    monkeypatch.setattr(mfin.deeponet, "load_solver", lambda: Fake(None))
+    rec = recommend(st, 5.0, solver="neural")
+    assert rec.solver.startswith("neural->analytic") and np.allclose(rec.qp.pi, exact.qp.pi)
     with pytest.raises(ValueError):
         recommend(st, 5.0, solver="foo")
 
