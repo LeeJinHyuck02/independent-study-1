@@ -10,6 +10,7 @@ from datetime import timedelta
 
 import pandas as pd
 
+from mfin.data.cache import DataUnavailableError
 from mfin.data.loaders import get_prices
 
 # 종목 코드 -> 만기(년)
@@ -40,9 +41,19 @@ def get_vix_term(
 
 
 def latest_vix_term(**kw) -> pd.Series:
-    """VIX 기간구조의 가장 최근 행 (만기 -> 변동성). NaN은 뺀다."""
+    """VIX 기간구조의 가장 최근 '완전한' 행 (만기 -> 변동성). NaN은 뺀다.
+
+    미국 장 시작 전에는 Yahoo가 오늘 날짜 행에 ^VIX(GTH 시간대 값) 하나만 채워 두므로
+    마지막 행을 그대로 쓰면 만기가 하나뿐인 기간구조가 된다. 그래서 최근 20일 중 만기 수가
+    가장 많은 행들 가운데 가장 최근 행을 고른다. 날짜가 다른 값을 섞지 않으려고 열별 ffill은
+    쓰지 않으며, 그 대가로 장중에는 오늘 행이 다 채워지기 전까지 전 거래일 종가 행이 나온다.
+    """
     start = (pd.Timestamp.today() - pd.Timedelta(days=20)).strftime("%Y-%m-%d")
     term = get_vix_term(start=start, **kw).dropna(how="all")
-    row = term.iloc[-1].dropna()
-    row.name = term.index[-1]
+    if term.empty:
+        raise DataUnavailableError("no VIX term structure in the last 20 days")
+    counts = term.notna().sum(axis=1)
+    full = term[counts == counts.max()]
+    row = full.iloc[-1].dropna()
+    row.name = full.index[-1]
     return row

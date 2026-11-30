@@ -5,18 +5,21 @@ name: option-chain-snapshot
 
 on:
   schedule:
-    # UTC 기준. 겨울(EST) 11:23·14:13 ET, 서머타임(EDT) 12:23·15:13 ET로 연중 장중이다.
-    # 예약 실행은 10–60분 늦어질 수 있어 마감(16:00, 반일장 13:00) 직전을 피했다.
-    - cron: "23 16 * * 1-5"
-    - cron: "13 19 * * 1-5"
+    # 예약 실행은 실제로 5.5–10.5시간 늦게 시작한다(2026-11-19~27 관측: 16:23·19:13 UTC 예약이
+    # 22:41–04:16 UTC에 돌아 전부 장 마감 후였다). 그래서 UTC 03–20시에 매시 실행해
+    # 지연이 0–12시간 어느 쪽이어도 장중(EST 15–21 UTC, EDT 14–20 UTC)에 몇 번은 걸리게 한다.
+    # 수집기는 정규장 창(10:00–16:00 ET) 밖이거나 오늘 파일이 이미 good이면 다운로드 없이 끝낸다.
+    - cron: "17 3-20 * * 1-5"
+    # 마감 후 점검(16:41 EST / 17:41 EDT, 늦어져도 다음 개장 전): 마지막 거래일 파일이 없으면 실패 → 실패 메일
+    - cron: "41 21 * * 1-5"
   workflow_dispatch:
     inputs:
       force:
         description: "Save even if quotes look stale"
         type: boolean
         default: false
-      require_today:
-        description: "Fail if the market traded today but no snapshot for today exists"
+      require_last_session:
+        description: "Fail if the last trading session has closed without a snapshot"
         type: boolean
         default: false
 
@@ -55,12 +58,12 @@ jobs:
 
       - name: Collect
         env:
-          # 마지막 회차(13 19)에서만 "오늘 장이 열렸는데 파일이 없으면 실패"를 켠다
-          REQUIRE_TODAY: ${{ github.event.schedule == '13 19 * * 1-5' || inputs.require_today == true }}
+          # 마감 후 점검 회차(41 21)에서만 "마지막 거래일 파일이 없으면 실패"를 켠다
+          REQUIRE_LAST_SESSION: ${{ github.event.schedule == '41 21 * * 1-5' || inputs.require_last_session == true }}
           FORCE: ${{ inputs.force == true }}
         run: |
           args="--out-dir store/snapshots"
-          if [ "$REQUIRE_TODAY" = "true" ]; then args="$args --require-today"; fi
+          if [ "$REQUIRE_LAST_SESSION" = "true" ]; then args="$args --require-last-session"; fi
           if [ "$FORCE" = "true" ]; then args="$args --force"; fi
           python -m mfin.data.snapshot_collector $args
 

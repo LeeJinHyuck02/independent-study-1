@@ -1,4 +1,4 @@
-"""옵션체인 스냅샷 수집기의 저장 판정 (네트워크 없이 가짜 체인으로)."""
+"""옵션체인 스냅샷 수집기의 저장 판정·같은 날 교체·점검 회차 (네트워크 없이 가짜 체인으로)."""
 
 import numpy as np
 import pandas as pd
@@ -30,26 +30,61 @@ def fake_chain(quote_time, atm_quoted=1.0, far_quoted=0.0):
 @pytest.fixture
 def market(monkeypatch):
     """fetch_chain과 현재 시각을 바꿔 끼운다. state['chain'], state['now']를 테스트가 정한다."""
-    state = {"now": OPEN_DAY, "chain": fake_chain(OPEN_DAY - pd.Timedelta(minutes=2))}
-    monkeypatch.setattr(sc, "fetch_chain", lambda *a, **k: state["chain"])
+    state = {"now": OPEN_DAY, "chain": fake_chain(OPEN_DAY - pd.Timedelta(minutes=2)), "calls": 0}
+
+    def fetch(*a, **k):
+        state["calls"] += 1
+        return state["chain"]
+
+    monkeypatch.setattr(sc, "fetch_chain", fetch)
     monkeypatch.setattr(sc, "_now", lambda: state["now"])
     return state
 
 
+def _set(market, quote_time, atm_quoted=1.0, lag_min=1):
+    market["chain"] = fake_chain(quote_time, atm_quoted)
+    market["now"] = quote_time + pd.Timedelta(minutes=lag_min)
+
+
+# ------------------------------------------------------------------------------- 판정
+
+
 def test_assess_live_quotes_valid_even_if_far_strikes_unquoted():
     a = sc.assess(fake_chain(OPEN_DAY, atm_quoted=0.9, far_quoted=0.0), now=OPEN_DAY + pd.Timedelta(minutes=5))
-    assert a.valid and a.two_sided_atm == pytest.approx(0.9, abs=0.05) and a.two_sided_all < 0.5
+    assert a.valid and a.good and a.in_session
+    assert a.two_sided_atm == pytest.approx(0.9, abs=0.05) and a.two_sided_all < 0.5
 
 
-def test_assess_rejects_thin_quotes_and_stale_quotes():
-    thin = sc.assess(fake_chain(OPEN_DAY, atm_quoted=0.5), now=OPEN_DAY)
-    assert not thin.valid and "two-sided" in thin.reasons[0]
-    stale = sc.assess(fake_chain(OPEN_DAY), now=OPEN_DAY + pd.Timedelta(hours=3))
-    assert not stale.valid and "min old" in stale.reasons[0]
+def test_assess_thin_quotes_are_savable_but_not_good():
+    a = sc.assess(fake_chain(OPEN_DAY, atm_quoted=0.15), now=OPEN_DAY)
+    assert a.valid and not a.good
+
+
+def test_assess_rejects_cleared_and_stale_quotes():
+    cleared = sc.assess(fake_chain(OPEN_DAY, atm_quoted=0.02), now=OPEN_DAY)
+    assert not cleared.valid and "two-sided" in cleared.reasons[0]
+    stale = sc.assess(fake_chain(OPEN_DAY - pd.Timedelta(hours=3)), now=OPEN_DAY)
+    assert not stale.valid and stale.in_session and "min old" in stale.reasons[0]
+
+
+@pytest.mark.parametrize("hhmm", ["09:45", "16:00", "20:30"])
+def test_assess_rejects_fresh_quotes_outside_regular_session(hhmm):
+    # 개장 직후(지연 호가가 덜 참)와 GTH 시간대는 호가가 신선해도 저장하지 않는다
+    t = pd.Timestamp(f"2026-11-20 {hhmm}", tz=NY)
+    a = sc.assess(fake_chain(t - pd.Timedelta(minutes=1)), now=t)
+    assert not a.valid and not a.in_session and "outside regular session" in a.reasons[0]
+
+
+def test_weekend_is_outside_session():
+    assert not sc.in_session(pd.Timestamp("2026-11-21 12:00", tz=NY))
+    assert sc.in_session(pd.Timestamp("2026-11-20 12:00", tz=NY))
+
+
+# ------------------------------------------------------------------------------- 저장·교체
 
 
 def test_skip_does_not_write_unless_forced(market, tmp_path):
-    market["chain"] = fake_chain(OPEN_DAY, atm_quoted=0.2)
+    market["chain"] = fake_chain(OPEN_DAY, atm_quoted=0.0)
     res = sc.collect(out_dir=tmp_path)
     assert res.status == "skipped" and not res.path.exists()
     res = sc.collect(out_dir=tmp_path, force=True)
@@ -57,47 +92,94 @@ def test_skip_does_not_write_unless_forced(market, tmp_path):
     assert res.path.name == "SPX_20261120.parquet"
 
 
-def test_later_valid_snapshot_replaces_earlier(market, tmp_path):
-    early, late = OPEN_DAY - pd.Timedelta(hours=2), OPEN_DAY
-    market["chain"], market["now"] = fake_chain(late), late + pd.Timedelta(minutes=1)
-    assert sc.collect(out_dir=tmp_path).status == "saved"
-    # 시세 시각이 더 이른 유효 스냅샷은 기존 파일을 덮지 않는다
-    market["chain"], market["now"] = fake_chain(early), early + pd.Timedelta(minutes=1)
-    res = sc.collect(out_dir=tmp_path)
-    assert res.status == "kept"
-    assert pd.read_parquet(res.path)["quote_time"].iloc[0] == late
-    # 더 늦은 스냅샷은 교체한다
-    later = late + pd.Timedelta(hours=1)
-    market["chain"], market["now"] = fake_chain(later), later + pd.Timedelta(minutes=1)
-    assert sc.collect(out_dir=tmp_path).status == "saved"
-    assert pd.read_parquet(res.path)["quote_time"].iloc[0] == later
+def test_best_snapshot_of_the_day_is_kept(market, tmp_path):
+    steps = [  # (시세 시각, ATM 호가 비율, 기대 결과)
+        ("10:30", 0.3, "saved"),  # 첫 저장: 얇아도 남긴다
+        ("11:30", 0.2, "kept"),  # 더 얇으면 그대로
+        ("12:30", 0.6, "saved"),  # 나아지면 교체
+        ("13:30", 0.9, "saved"),  # good
+        ("14:30", 1.0, "kept"),  # good이 생긴 뒤에는 바꾸지 않는다
+    ]
+    kept_quote = None
+    for hhmm, frac, expected in steps:
+        _set(market, pd.Timestamp(f"2026-11-20 {hhmm}", tz=NY), frac)
+        res = sc.collect(out_dir=tmp_path)
+        assert res.status == expected, hhmm
+        if expected == "saved":
+            kept_quote = market["chain"]["quote_time"].iloc[0]
+        assert pd.read_parquet(res.path)["quote_time"].iloc[0] == kept_quote
+    assert sc._existing_two_sided(res.path) == pytest.approx(0.9, abs=0.05)
 
 
-def test_require_today_fails_only_when_market_traded_today(market, tmp_path):
-    args = ["--out-dir", str(tmp_path), "--require-today"]
-    # 오늘 장이 열렸는데(시세 날짜 = 오늘) 호가가 오래돼 저장하지 못함 -> 실패
-    market["chain"] = fake_chain(OPEN_DAY.replace(hour=13))
-    market["now"] = OPEN_DAY.replace(hour=15)
-    assert sc.main(args) == 1
-    # 같은 날 앞선 회차가 저장해 두었으면 성공
-    market["chain"], market["now"] = fake_chain(OPEN_DAY), OPEN_DAY + pd.Timedelta(minutes=3)
+def test_corrupt_existing_file_is_replaced(market, tmp_path):
+    _set(market, OPEN_DAY, 0.5)
+    path = sc.snapshot_path(tmp_path, "SPX", OPEN_DAY)
+    path.write_bytes(b"not a parquet file")
+    assert sc.collect(out_dir=tmp_path).status == "saved"
+
+
+# ------------------------------------------------------------------------------- main: 일반 실행
+
+
+def test_main_does_not_download_outside_session(market, tmp_path):
+    market["now"] = pd.Timestamp("2026-11-30 05:30", tz=NY)
     assert sc.main(["--out-dir", str(tmp_path)]) == 0
-    market["chain"] = fake_chain(OPEN_DAY.replace(hour=13))
-    market["now"] = OPEN_DAY.replace(hour=15)
-    assert sc.main(args) == 0
+    assert market["calls"] == 0
 
 
-def test_require_today_passes_on_holiday(market, tmp_path):
-    # 추수감사절 11/26: 시세 시각이 전 거래일 마감이므로 실패로 치지 않는다
-    market["chain"] = fake_chain(pd.Timestamp("2026-11-25 16:15", tz=NY))
-    market["now"] = pd.Timestamp("2026-11-26 14:13", tz=NY)
-    assert sc.main(["--out-dir", str(tmp_path), "--require-today"]) == 0
-    assert not any(tmp_path.iterdir())
+def test_main_does_not_download_when_today_is_already_good(market, tmp_path):
+    _set(market, OPEN_DAY, 0.9)
+    assert sc.main(["--out-dir", str(tmp_path)]) == 0 and market["calls"] == 1
+    market["now"] = OPEN_DAY + pd.Timedelta(hours=1)
+    assert sc.main(["--out-dir", str(tmp_path)]) == 0 and market["calls"] == 1
+    # 얇은 파일만 있으면 다시 받는다
+    other = tmp_path / "thin"
+    _set(market, OPEN_DAY, 0.3)
+    sc.main(["--out-dir", str(other)])
+    market["now"] = OPEN_DAY + pd.Timedelta(hours=1)
+    sc.main(["--out-dir", str(other)])
+    assert market["calls"] == 3
 
 
-def test_download_failure_exits_1(monkeypatch, tmp_path):
+def test_download_failure_warns_in_regular_runs_and_fails_the_check(market, monkeypatch, tmp_path):
     def boom(*a, **k):
         raise sc.DataUnavailableError("blocked")
 
     monkeypatch.setattr(sc, "fetch_chain", boom)
-    assert sc.main(["--out-dir", str(tmp_path)]) == 1
+    assert sc.main(["--out-dir", str(tmp_path)]) == 0
+    assert sc.main(["--out-dir", str(tmp_path), "--require-last-session"]) == 1
+
+
+# ------------------------------------------------------------------------------- main: 마감 후 점검
+
+
+def test_require_last_session_fails_only_when_that_session_is_missing(market, tmp_path):
+    args = ["--out-dir", str(tmp_path), "--require-last-session"]
+    # 금요일 마감 후(예약 실행이 늦어져 토요일 새벽에 돌아도 같다): 금요일 파일이 없으면 실패
+    market["chain"] = fake_chain(pd.Timestamp("2026-11-20 16:14", tz=NY))
+    for now in ("2026-11-20 16:41", "2026-11-21 02:30"):
+        market["now"] = pd.Timestamp(now, tz=NY)
+        assert sc.main(args) == 1
+    # 장중에 저장해 두었으면 성공 (점검 회차는 판정 미달이라 새로 저장하지 않는다)
+    _set(market, OPEN_DAY, 0.4)
+    assert sc.main(["--out-dir", str(tmp_path)]) == 0
+    market["chain"] = fake_chain(pd.Timestamp("2026-11-20 16:14", tz=NY))
+    market["now"] = pd.Timestamp("2026-11-21 02:30", tz=NY)
+    assert sc.main(args) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["SPX_20261120.parquet"]
+
+
+def test_require_last_session_before_the_close_does_not_fail(market, tmp_path):
+    # 예약 실행이 다음 날 장중까지 밀린 경우: 오늘 세션이 아직 끝나지 않았으므로 판단하지 않는다
+    _set(market, OPEN_DAY, 0.0)
+    assert sc.main(["--out-dir", str(tmp_path), "--require-last-session"]) == 0
+
+
+def test_require_last_session_on_holiday_checks_the_previous_session(market, tmp_path):
+    # 추수감사절 11/26 밤: 시세 시각이 11/25 마감이므로 11/25 파일을 본다
+    args = ["--out-dir", str(tmp_path), "--require-last-session"]
+    market["chain"] = fake_chain(pd.Timestamp("2026-11-25 16:15", tz=NY))
+    market["now"] = pd.Timestamp("2026-11-26 21:00", tz=NY)
+    assert sc.main(args) == 1
+    fake_chain(pd.Timestamp("2026-11-25 14:00", tz=NY)).to_parquet(tmp_path / "SPX_20261125.parquet")
+    assert sc.main(args) == 0

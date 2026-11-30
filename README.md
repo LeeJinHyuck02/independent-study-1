@@ -89,7 +89,7 @@ flowchart TD
 
 | 단계 | 모듈 | 내용 | 상태 | 비고 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Step 1** | **데이터 계층** | 옵션체인 정제, VIX 기간구조, 캐시 시스템, 옵션체인 스냅샷 자동 수집(GitHub Actions) | ✅ 완료 | 자동 수집은 첫 장중 실행으로 확인 예정 |
+| **Step 1** | **데이터 계층** | 옵션체인 정제, VIX 기간구조, 캐시 시스템, 옵션체인 스냅샷 자동 수집(GitHub Actions) | ✅ 완료 | 2026-11-30 예약 지연 대응(매시 실행·그날 최고 품질 유지), 장중 저장 확인 예정 |
 | **Step 1** | **모듈 A (변동성)** | 블랙-숄즈 역문제 (해석해 적합 vs 역방향 PINN) | ✅ 완료 | 특이점 분리(Bachelier) 적용 |
 | **Step 2** | **모듈 B 엔진** | Merton 해석해·제약 QP, 다자산 Almgren–Chriss Riccati, n=1·2 FDM 교차검증 | ✅ 완료 | 2026-11-15 |
 | **Step 2** | **모듈 B 연구 (B2)** | 다자산 Almgren–Chriss PINN 차원 확장(n=1→10), 기준해 ablation | ✅ 완료 | 2026-11-19, n=10까지 오차 0.25% 미만 |
@@ -215,16 +215,19 @@ python -m mfin.experiments.module_a --live --fast
 yfinance는 과거 옵션체인을 주지 않으므로, 매 거래일 **미국 장중**에 SPX 옵션체인 전체를 스냅샷으로 저장해 둡니다. 놓친 날은 나중에 받을 수 없습니다.
 
 #### 자동 수집: GitHub Actions (기본, PC가 꺼져 있어도 동작)
-[.github/workflows/snapshot.yml](.github/workflows/snapshot.yml)이 평일 두 번 실행되어, 결과를 이 저장소의 **`data-snapshots` 브랜치** `snapshots/` 폴더에 커밋합니다(하루 약 300KB).
+[.github/workflows/snapshot.yml](.github/workflows/snapshot.yml)이 평일에 매시 실행되어, 결과를 이 저장소의 **`data-snapshots` 브랜치** `snapshots/` 폴더에 커밋합니다(하루 약 300KB).
 
-| 실행 (UTC) | 겨울 (EST) | 서머타임 (EDT) | 비고 |
-| :--- | :--- | :--- | :--- |
-| 16:23 | 11:23 ET | 12:23 ET | 반일장(13:00 마감)에도 장중 |
-| 19:13 | 14:13 ET | 15:13 ET | 오늘 장이 열렸는데 오늘 파일이 없으면 실패 처리 → GitHub 실패 메일 |
+| 실행 (UTC) | 역할 | 비고 |
+| :--- | :--- | :--- |
+| 03:17–20:17 매시 | 수집 | 정규장 창(10:00–16:00 ET) 밖이거나 오늘 파일이 이미 good이면 다운로드 없이 종료 |
+| 21:41 | 마감 후 점검 | 마지막 거래일 파일이 없으면 실패 처리 → GitHub 실패 메일 (하루 한 번) |
 
-- 수집기는 저장 전에 **ATM 근방 호가 비율 ≥ 80%** 와 **시세가 45분 이내**인지 확인합니다. 휴장일·장 마감 후 실행은 저장하지 않고 건너뜁니다(실행 요약에 경고). 같은 날 두 번 받으면 더 늦은 스냅샷이 남습니다.
-- 수동 실행: GitHub 저장소의 **Actions → option-chain-snapshot → Run workflow**. 장중에 한 번 돌려 로그의 호가 비율과 Yahoo 차단(HTTP 429) 여부를 확인하세요.
-- 예약 실행은 기본 브랜치(main)에 워크플로 파일이 있어야 동작하며, GitHub 사정으로 10–60분 늦어지거나 드물게 빠질 수 있습니다.
+- **왜 매시인가**: GitHub 예약 실행이 실제로는 5.5–10.5시간 늦게 시작합니다(2026-11-19~27 관측). 예전 일정(16:23·19:13 UTC 두 번)은 전부 장 마감 후에 돌아 한 장도 저장하지 못했습니다. 매시 실행하면 지연이 0–12시간 어느 쪽이어도 장중에 몇 번은 걸립니다.
+- **저장 판정**: 정규장 창 안, 시세 45분 이내, ATM 근방 양방향 호가 비율 ≥ 5%(장 마감 후 Yahoo가 호가를 지우면 1–2%)를 모두 만족해야 저장합니다. 개장 직후 30분은 지연 호가가 덜 채워져 있어 뺐습니다(11/20 09:46 ET 실행에서 15%).
+- **같은 날 교체**: 그날 가장 좋은 스냅샷이 남습니다. 비율 80% 이상(good)이 저장되면 그날은 더 받지 않고, 그 전까지는 비율이 더 높은 스냅샷으로 바꿉니다. good이 아닌 채로 저장하면 실행 요약에 경고가 남습니다.
+- 실행 로그에는 ATM 양방향 호가 비율을 |K/S−1| 구간·계약 root(SPX/SPXW)별로 나눠 찍습니다. 80% 기준이 장중 실제 값에 맞는지 이 로그로 확인합니다.
+- 수동 실행: GitHub 저장소의 **Actions → option-chain-snapshot → Run workflow**. 장중(10:00–16:00 ET, 겨울 한국 시간 00:00–06:00)에 돌리면 그날 스냅샷을 바로 확보합니다.
+- 예약 실행은 기본 브랜치(main)에 워크플로 파일이 있어야 동작합니다. 일반 회차의 다운로드 실패(Yahoo 차단 등)는 경고만 남기고, 놓친 날은 마감 후 점검 회차가 실패 메일로 알립니다.
 
 로컬로 가져오기 (`data_cache/snapshots/`에 풀림, 같은 이름 파일은 덮어씀):
 ```powershell
@@ -237,6 +240,7 @@ tar -xf data_cache\snapshots.tar -C data_cache; Remove-Item data_cache\snapshots
 ```powershell
 python -m mfin.data.snapshot_collector                 # 결과: data_cache/snapshots/SPX_YYYYMMDD.parquet
 python -m mfin.data.snapshot_collector --force         # 판정과 무관하게 저장 (장외 시험용)
+python -m mfin.data.snapshot_collector --require-last-session   # 마지막 거래일 파일이 있는지 점검 (없으면 종료코드 1)
 ```
 
 > [!IMPORTANT]
