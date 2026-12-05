@@ -67,12 +67,18 @@ def test_assess_rejects_cleared_and_stale_quotes():
     assert not stale.valid and stale.in_session and "min old" in stale.reasons[0]
 
 
-@pytest.mark.parametrize("hhmm", ["09:45", "16:00", "20:30"])
+@pytest.mark.parametrize("hhmm", ["09:45", "16:15", "20:30"])
 def test_assess_rejects_fresh_quotes_outside_regular_session(hhmm):
     # 개장 직후(지연 호가가 덜 참)와 GTH 시간대는 호가가 신선해도 저장하지 않는다
     t = pd.Timestamp(f"2026-11-20 {hhmm}", tz=NY)
     a = sc.assess(fake_chain(t - pd.Timedelta(minutes=1)), now=t)
     assert not a.valid and not a.in_session and "outside regular session" in a.reasons[0]
+
+
+def test_session_runs_until_spx_options_close():
+    # SPX 옵션 정규 거래는 16:15 ET까지. 16:00-16:15 실행도 장중으로 본다
+    assert sc.in_session(pd.Timestamp("2026-12-03 16:09", tz=NY))
+    assert not sc.in_session(pd.Timestamp("2026-12-03 16:15", tz=NY))
 
 
 def test_weekend_is_outside_session():
@@ -167,6 +173,13 @@ def test_require_last_session_fails_only_when_that_session_is_missing(market, tm
     market["now"] = pd.Timestamp("2026-11-21 02:30", tz=NY)
     assert sc.main(args) == 0
     assert [p.name for p in tmp_path.iterdir()] == ["SPX_20261120.parquet"]
+
+
+def test_check_run_between_index_and_options_close_saves(market, tmp_path):
+    # 2026-12-03 회귀: 늦어진 예약 실행이 16:09 ET에 돌았다. 호가가 살아 있으면 저장하고 실패하지 않는다
+    _set(market, pd.Timestamp("2026-12-03 15:58", tz=NY), 0.9, lag_min=11)
+    assert sc.main(["--out-dir", str(tmp_path), "--require-last-session"]) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["SPX_20261203.parquet"]
 
 
 def test_require_last_session_before_the_close_does_not_fail(market, tmp_path):
