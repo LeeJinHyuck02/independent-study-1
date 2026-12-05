@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from mfin.backtest.costs import CostModel, ExecutionCost, ProportionalCost  # noqa: F401 (ProportionalCost 재노출)
-from mfin.backtest.metrics import drawdown, performance_table
+from mfin.backtest.metrics import drawdown, performance_table, rf_per_period
 from mfin.backtest.strategies import RebalanceContext, Strategy, build_strategy
 from mfin.paths import CONFIG_DIR, ROOT
 from mfin.portfolio.estimators import EstimatorConfig
@@ -245,9 +245,7 @@ def run_backtest(cfg: BacktestConfig, data: BacktestData | None = None, verbose:
 def metrics_table(results: dict[str, StrategyResult], data: BacktestData) -> pd.DataFrame:
     rows = {}
     for name, res in results.items():
-        idx = res.nav_net.index
-        dt = pd.Series(np.r_[0.0, np.diff(idx.values).astype("timedelta64[D]").astype(float)], index=idx)
-        rf_daily = np.expm1(data.rf.reindex(idx).fillna(0.0).shift(1).fillna(0.0) * dt / 365.0)
+        rf_daily = rf_per_period(data.rf, res.nav_net.index)
         rows[name] = performance_table(res.nav_net, res.nav_gross, rf_daily, res.turnover, res.costs)
         d = res.cost_detail
         # 충격비용은 total_cost에 포함된 금액, 가격위험(phi x 분산)은 비용이 아니라 기록용이다

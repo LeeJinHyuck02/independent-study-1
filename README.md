@@ -96,7 +96,7 @@ flowchart TD
 | **Step 2** | **모듈 B 연구 (B1)** | Merton PI-DeepONet (CRRA 분리, 라벨 없는 HJB 학습), `solver="neural"` 연결, 엔진 대비 평가·백테스트 | ✅ 완료 | 2026-11-30. 효용 손실 연 3bp, 비중 L1 목표(1e-2)는 미달 |
 | **Step 3** | **모듈 C (추천 엔진)** | 상태 추정, 목표 비중, 위험 리포트, 체결 스케줄 | ✅ 1차 완료 | 실시간 CLI 포함 |
 | **Step 3** | **결과 확인 앱** | Streamlit 3탭: 오늘의 추천, 추천 근거, 백테스트 비교 | ✅ 1차 완료 | `python -m mfin.app` |
-| **Step 4** | **모듈 D (백테스트)** | 2021–2025 rolling 백테스트, 5개 전략 비교, AC 충격비용 차감, ablation(γ·AUM×체결 방식·리밸런싱 주기) | ✅ 2차 완료 | 2026-11-30. 엔진 대 DeepONet 비교는 6절. 체결 Monte Carlo·Sharpe 부트스트랩은 남음 |
+| **Step 4** | **모듈 D (백테스트)** | 2021–2025 rolling 백테스트, 5개 전략 비교, AC 충격비용 차감, ablation(γ·AUM×체결 방식·리밸런싱 주기) | ✅ 2차 완료 | 2026-11-30. 엔진 대 DeepONet 비교는 6절. Sharpe 부트스트랩 검정 2026-12-06. 체결 Monte Carlo는 해석적 평균–분산(ablation)으로 대체 |
 | **Step 4** | **모듈 D (모의운용)** | Alpaca Paper 연동 | ⏳ 15주차 | |
 
 ---
@@ -302,7 +302,29 @@ python -m mfin.backtest.ablation --config configs/main.toml
   | markowitz | $100M | 32.5 | 100.9 | 37.8 | 38.0 |
 
   충격비용은 거래액의 제곱에 비례해 운용자산이 클수록 커집니다. 30분 안에 몰아 체결하면 $100M Markowitz의 비용손실이 하루에 나눠 체결할 때의 2.7배입니다. AC는 TWAP보다 기대 충격비용이 조금 크고 그 대신 체결 중 가격위험이 작습니다(평균–분산 최적).
+  체결 비용의 평균(`impact_cost`)과 가격위험 페널티(`risk_penalty` = λ·분산)는 선형 충격 모형의 닫힌 해로 계산합니다. 그래서 계획했던 체결 Monte Carlo는 따로 돌리지 않았습니다.
 - **리밸런싱 주기**: 주간 리밸런싱은 Merton 전략의 회전율과 비용을 2.5–4.5배로 늘리고 Sharpe를 낮춥니다(merton_hist 0.92 → 0.72, proposed 0.65 → 0.52). 2%p 밴드는 Merton 전략에서는 거의 걸리지 않습니다. 주간 목표 비중 변화가 대개 2%p를 넘기 때문입니다(proposed 회전율 9.87 → 9.81). 밴드 효과는 1/N에서만 보입니다(회전율 0.99 → 0.40).
+
+#### Sharpe 차이 부트스트랩 검정
+위 백테스트의 Sharpe 차이가 5년 표본의 우연으로 설명되는지 봅니다. 일간 초과수익을 전략 전체에 대해 같은 날짜 묶음으로 다시 뽑는 정상 부트스트랩(평균 블록 21거래일, 10,000회)을 씁니다. 신뢰구간은 p값과 같은 검정을 뒤집은 기본(basic) 구간이고, 10개 쌍은 Holm 방법으로 다중비교를 보정합니다. Memmel(2003) 해석 표준오차를 대조용으로 함께 냅니다. 약 1분 걸립니다.
+```powershell
+python -m mfin.backtest.bootstrap --config configs/main.toml
+# 결과: results/backtest/bootstrap/ pairs.csv, strategies.csv, block_sensitivity.csv, sharpe_diff.png
+```
+
+| 비교 (a − b) | Sharpe 차이 | 95% CI | p (부트스트랩) | p (Holm) | p (Memmel) |
+|---|---:|---:|---:|---:|---:|
+| proposed − merton_hist | −0.27 | [−0.54, 0.02] | 0.058 | 0.58 | 0.12 |
+| proposed − equal_weight | −0.21 | [−0.73, 0.37] | 0.46 | 1.00 | 0.51 |
+| proposed − spy_buyhold | −0.04 | [−0.68, 0.62] | 0.90 | 1.00 | 0.90 |
+| merton_hist − spy_buyhold | 0.23 | [−0.44, 0.91] | 0.51 | 1.00 | 0.48 |
+| proposed_neural − proposed | −0.02 | [−0.12, 0.07] | 0.60 | — | 0.62 |
+
+- 10개 쌍 중 5% 수준에서 유의한 차이는 없습니다. 전략 하나의 Sharpe 구간 폭만 약 ±0.7입니다(예: SPY [−0.10, 1.42]).
+- **proposed − merton_hist**는 경계선입니다. 두 전략은 변동성 입력만 다르고 일간 수익률 상관이 높아서(0.93), 차이의 표준오차(0.14)가 다른 쌍보다 훨씬 작습니다. 이 쌍만 사전에 정한 비교로 보면 p = 0.06–0.12(블록 길이와 방법에 따라)로 "약한 증거", 10개 쌍을 함께 보정하면 유의하지 않습니다.
+- 평균 블록 길이를 1, 5, 21, 63일로 바꿔도 결론은 같습니다(`block_sensitivity.csv`).
+- DeepONet으로 엔진을 대체해도 Sharpe 차이는 −0.02(proposed), −0.02(merton_hist)로 0과 구별되지 않습니다.
+- 같은 재표본으로 다시 만든 경로의 MDD 범위(2.5–97.5%)는 proposed [−12.1%, −4.4%], merton_hist [−16.6%, −6.5%], SPY [−38.0%, −12.9%], Markowitz [−40.3%, −12.8%]입니다. proposed의 범위는 SPY·Markowitz와는 겹치지 않지만 merton_hist·1/N과는 겹칩니다. 이 범위는 전략별 주변분포이고 차이의 검정은 아닙니다.
 
 ### 5. 오늘 기준 추천 (모듈 C)
 ```powershell

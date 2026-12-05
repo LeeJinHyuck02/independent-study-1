@@ -11,6 +11,15 @@ def drawdown(nav: pd.Series) -> pd.Series:
     return nav / nav.cummax() - 1.0
 
 
+def rf_per_period(rf_annual: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
+    """연속복리 연 무위험금리를 ``index``의 각 구간(전 거래일 종가 -> 당일 종가) 수익률로 바꾼다.
+
+    구간 수익률 = exp(r_{t-1} * Δt / 365) - 1, Δt는 달력일 수. 첫 행은 0이다.
+    """
+    dt = pd.Series(np.r_[0.0, np.diff(index.values).astype("timedelta64[D]").astype(float)], index=index)
+    return np.expm1(rf_annual.reindex(index).fillna(0.0).shift(1).fillna(0.0) * dt / 365.0)
+
+
 def cagr(nav: pd.Series, periods_per_year: int = 252) -> float:
     years = (len(nav) - 1) / periods_per_year
     return float((nav.iloc[-1] / nav.iloc[0]) ** (1.0 / years) - 1.0)
