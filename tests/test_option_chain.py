@@ -100,3 +100,17 @@ def test_to_otm_calls_requires_forward():
     fwd = implied_forward(clean, r=R)
     otm = to_otm_calls(clean, fwd)
     assert np.allclose(otm["v"], otm["call_price"] / (otm["D"] * otm["K"]))
+
+
+def test_load_snapshot_reselects_expiries_from_quote_time(tmp_path):
+    from mfin.data.option_chain import load_snapshot
+
+    # 0DTE, 5일, 30일, 반년, 2년 만기가 담긴 스냅샷: 7-365일 범위와 목표 일수로 다시 고른다
+    chain = make_chain(maturities=(0.2 / 365, 5 / 365, 30 / 365, 0.5, 2.0))
+    path = tmp_path / "SPX_20261106.parquet"
+    chain.to_parquet(path)
+    days = lambda c: sorted(round(t * 365) for t in c["T"].unique())  # noqa: E731
+    assert days(load_snapshot(path, 7, 365)) == [30, 182]
+    assert days(load_snapshot(path, 7, 365, target_days=[30])) == [30]
+    out = load_snapshot(path, 7, 365)
+    assert list(out.columns) == list(chain.columns) and out["quote_time"].iloc[0] == QUOTE

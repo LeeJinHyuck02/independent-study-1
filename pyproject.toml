@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest"]
 app = ["streamlit>=1.50"]
+live = ["alpaca-py>=0.45"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

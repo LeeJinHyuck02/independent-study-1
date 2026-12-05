@@ -97,7 +97,7 @@ flowchart TD
 | **Step 3** | **모듈 C (추천 엔진)** | 상태 추정, 목표 비중, 위험 리포트, 체결 스케줄 | ✅ 1차 완료 | 실시간 CLI 포함 |
 | **Step 3** | **결과 확인 앱** | Streamlit 3탭: 오늘의 추천, 추천 근거, 백테스트 비교 | ✅ 1차 완료 | `python -m mfin.app` |
 | **Step 4** | **모듈 D (백테스트)** | 2021–2025 rolling 백테스트, 5개 전략 비교, AC 충격비용 차감, ablation(γ·AUM×체결 방식·리밸런싱 주기) | ✅ 2차 완료 | 2026-11-30. 엔진 대 DeepONet 비교는 6절. Sharpe 부트스트랩 검정 2026-12-06. 체결 Monte Carlo는 해석적 평균–분산(ablation)으로 대체 |
-| **Step 4** | **모듈 D (모의운용)** | Alpaca Paper 연동 | ⏳ 15주차 | |
+| **Step 4** | **모듈 D (모의운용)** | Alpaca Paper 연동: 하루 한 번 엔진 비중 반영, 2%p 임계치, 3분할 주문, 체결·슬리피지 기록 | 🔄 진행 중 | 2026-12-06 코드 완성, 12/7(ET)부터 운용 |
 
 ---
 
@@ -211,7 +211,24 @@ python -m mfin.experiments.module_a --live
 
 # [빠른 확인용] 실데이터 학습 epoch 축소 버전 (약 5분)
 python -m mfin.experiments.module_a --live --fast
+
+# [실험 2, 저장된 장중 스냅샷] 주말·장외에는 Yahoo가 호가를 지우므로 수집해 둔 체인을 쓴다 (약 18분)
+python -m mfin.experiments.module_a --live --snapshot data_cache/snapshots/SPX_20261202.parquet
 ```
+
+`--snapshot`을 주면 무위험금리와 VIX 기간구조도 시세 날짜 기준으로 맞춥니다. 2026-12-02 11:45 ET 스냅샷(OTM 호가 3,042개 중 3,030개가 매수·매도 중간가) 결과는 `results/module_a/live_20261202/`에 있습니다.
+
+| 만기 | Brent ATM | 엔진 LSM | 역방향 PINN | PINN − Brent (vol pt) | PINN − 엔진 (vol pt) |
+|---|---:|---:|---:|---:|---:|
+| 2026-12-09 (T=0.02) | 14.63% | 14.96% | 14.98% | +0.35 | +0.01 |
+| 2026-12-31 (T=0.08) | 14.82% | 14.90% | 15.29% | +0.46 | +0.39 |
+| 2027-02-26 (T=0.24) | 15.69% | 15.85% | 15.80% | +0.10 | −0.05 |
+| 2027-05-21 (T=0.47) | 16.66% | 16.68% | 16.72% | +0.06 | +0.04 |
+| 2027-11-19 (T=0.96) | 17.66% | 17.70% | 17.77% | +0.11 | +0.07 |
+
+- 주말 체인(11/06, 전부 마지막 체결가)에서는 PINN − Brent가 최대 1.21 vol pt였는데, 장중 호가로는 0.46 vol pt로 줄었습니다.
+- PINN과 엔진(같은 밴드의 상수 σ 최소제곱)은 5개 중 4개 만기에서 0.07 vol pt 이내입니다. 연말 만기(T=0.08)만 0.39 vol pt 벌어졌는데, L-BFGS 마지막 단계에서 σ가 0.1505 → 0.1529로 움직인 채 끝나 수렴이 덜 된 것으로 보입니다.
+- 같은 날 VIX 지수들은 ATM 내재변동성보다 3–5 vol pt 높습니다(1개월 VIX 18.4% 대 ATM 14.8%). VIX는 OTM 풋까지 넣는 분산 스왑 방식이라 skew만큼 ATM보다 높게 나옵니다. 백테스트의 proposed(VIX 입력)가 현금을 많이 드는 이유 중 하나이고, 모의운용(옵션체인 ATM 입력)과의 차이를 만드는 요인입니다.
 
 ---
 
@@ -325,6 +342,20 @@ python -m mfin.backtest.bootstrap --config configs/main.toml
 - 평균 블록 길이를 1, 5, 21, 63일로 바꿔도 결론은 같습니다(`block_sensitivity.csv`).
 - DeepONet으로 엔진을 대체해도 Sharpe 차이는 −0.02(proposed), −0.02(merton_hist)로 0과 구별되지 않습니다.
 - 같은 재표본으로 다시 만든 경로의 MDD 범위(2.5–97.5%)는 proposed [−12.1%, −4.4%], merton_hist [−16.6%, −6.5%], SPY [−38.0%, −12.9%], Markowitz [−40.3%, −12.8%]입니다. proposed의 범위는 SPY·Markowitz와는 겹치지 않지만 merton_hist·1/N과는 겹칩니다. 이 범위는 전략별 주변분포이고 차이의 검정은 아닙니다.
+
+#### 모의운용 (Alpaca Paper)
+추천 엔진의 목표 비중을 Alpaca Paper 계좌에 하루 한 번 반영합니다. 기본 실행 경로는 GitHub Actions [paper_trade.yml](.github/workflows/paper_trade.yml)이고, 외부 스케줄러(cron-job.org)가 10:35 ET에 workflow_dispatch로 깨웁니다. 기록은 **`paper-trading` 브랜치** `paper/` 폴더(decisions.csv, orders.csv, equity.csv)에 쌓입니다.
+
+```powershell
+pip install -e ".[live]"                                          # alpaca-py
+python -m mfin.live.paper_trader --dry-run                        # 주문 없이 계산·기록만 (results/paper/)
+python -m mfin.live.paper_trader                                  # 실제 Paper 주문
+```
+
+- 키: 환경변수 `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` (로컬은 프로젝트 루트 `.env`, Actions는 저장소 Secrets). 코드는 paper 엔드포인트만 씁니다.
+- 절차: 장이 열려 있고 오늘 실행 기록이 없을 때만 동작합니다. 변동성은 SPX 옵션체인 → VIX → EWMA 순으로 정하고, 백테스트 proposed(VIX)가 냈을 비중도 `w_vix_*` 열에 함께 남깁니다.
+- 리밸런싱: max |목표 − 현재| > 2%p이면 모든 자산을 목표로 맞춥니다. 매도(수량) → 매수(금액) 순으로 10분 간격 3분할하고, 매수는 계좌 현금을 넘지 않게 줄입니다.
+- 슬리피지: 결정 시점 IEX 최근 체결가 대비 체결가 (bp, + = 불리).
 
 ### 5. 오늘 기준 추천 (모듈 C)
 ```powershell

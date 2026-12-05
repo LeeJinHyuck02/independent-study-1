@@ -2,12 +2,15 @@
 
     python -m mfin.experiments.module_a --synthetic [--fast]
     python -m mfin.experiments.module_a --live [--fast] [--n-pinn 5]
+    python -m mfin.experiments.module_a --live --snapshot data_cache/snapshots/SPX_20261202.parquet
 
 --synthetic : 참값 sigma = 0.2, 만기 0.1 / 0.5 / 1.0. 만기마다 다음을 비교한다.
               PINN(학습형 기준해), PINN(고정 기준해, sigma는 PDE로만 정해짐),
               Bachelier 기준해만 쓴 제거 실험, 해석식 최소제곱.
 --live      : SPX 옵션체인 -> Brent smile / ATM 기간구조 / skew, 몇 개 만기에 역방향 PINN,
               선도변동성 곡선(Brent, PINN, VIX).
+              --snapshot을 주면 지금 받는 대신 저장된 장중 스냅샷을 쓰고, 무위험금리와 VIX 기간구조도
+              시세 날짜 기준으로 맞춘다 (주말·장외에는 Yahoo가 호가를 지워 지금 받은 체인은 쓸 수 없다).
 결과(CSV + PNG)는 results/module_a/<synthetic | live_YYYYMMDD>/에 저장한다.
 """
 
@@ -144,13 +147,23 @@ def _pick(n_total: int, n: int) -> list[int]:
     return sorted(set(np.linspace(0, n_total - 1, n).round().astype(int).tolist()))
 
 
-def run_live(out_root: Path, fast: bool, n_pinn: int = 5, ticker: str = "^SPX") -> pd.DataFrame:
+LIVE_TARGET_DAYS = [7, 14, 30, 60, 90, 120, 180, 270, 365]
+
+
+def run_live(out_root: Path, fast: bool, n_pinn: int = 5, ticker: str = "^SPX",
+             snapshot: Path | None = None) -> pd.DataFrame:
     from mfin.data.loaders import latest_risk_free
-    from mfin.data.option_chain import fetch_chain, prepare_chain
+    from mfin.data.option_chain import fetch_chain, load_snapshot, prepare_chain
     from mfin.data.vix_term import latest_vix_term
 
-    r = latest_risk_free()
-    chain = fetch_chain(ticker, min_days=7, max_days=365, target_days=[7, 14, 30, 60, 90, 120, 180, 270, 365])
+    if snapshot is None:
+        chain = fetch_chain(ticker, min_days=7, max_days=365, target_days=LIVE_TARGET_DAYS)
+        asof = None
+    else:
+        chain = load_snapshot(snapshot, min_days=7, max_days=365, target_days=LIVE_TARGET_DAYS)
+        asof = chain["quote_time"].iloc[0]
+        print(f"snapshot {snapshot}: quote time {asof:%Y-%m-%d %H:%M} ET", flush=True)
+    r = latest_risk_free(asof=asof)
     quote_day = chain["quote_time"].iloc[0].strftime("%Y%m%d")
     out = out_root / f"live_{quote_day}"
     out.mkdir(parents=True, exist_ok=True)
@@ -210,7 +223,7 @@ def run_live(out_root: Path, fast: bool, n_pinn: int = 5, ticker: str = "^SPX") 
         curves["pinn"] = forward_vol_curve(comp["T"], comp["sigma_pinn"])
     vix = None
     try:
-        vix = latest_vix_term()
+        vix = latest_vix_term(asof=asof)
         curves["vix"] = vix_forward_vol_curve(vix)
     except Exception as e:  # noqa: BLE001
         print(f"VIX term structure unavailable: {e!r}")
@@ -274,6 +287,8 @@ def main() -> None:
     ap.add_argument("--fast", action="store_true", help="fewer training iterations (quick check)")
     ap.add_argument("--n-pinn", type=int, default=5, help="maturities fitted by the PINN in --live")
     ap.add_argument("--ticker", default="^SPX")
+    ap.add_argument("--snapshot", type=Path, default=None,
+                    help="saved option-chain snapshot (parquet) to use in --live instead of downloading now")
     ap.add_argument("--out", type=Path, default=RESULTS_DIR / "module_a")
     args = ap.parse_args()
     if not (args.synthetic or args.live):
@@ -281,7 +296,7 @@ def main() -> None:
     if args.synthetic:
         run_synthetic(args.out / "synthetic", args.fast)
     if args.live:
-        run_live(args.out, args.fast, args.n_pinn, args.ticker)
+        run_live(args.out, args.fast, args.n_pinn, args.ticker, args.snapshot)
 
 
 if __name__ == "__main__":

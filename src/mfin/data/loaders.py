@@ -93,11 +93,18 @@ def get_risk_free(start: str = "2005-01-01", end: str | None = None, **kw) -> pd
     return irx_to_continuous(irx)
 
 
-def latest_risk_free(default: float = 0.04) -> float:
-    """가장 최근 무위험금리. 다운로드가 실패하면 ``default``."""
+def latest_risk_free(default: float = 0.04, asof=None) -> float:
+    """가장 최근 무위험금리. ``asof``(날짜)가 주어지면 그날까지의 마지막 값. 다운로드가 실패하면 ``default``."""
     try:
-        start = (pd.Timestamp.today() - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
-        r = get_risk_free(start=start)
+        if asof is None:
+            start = (pd.Timestamp.today() - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+            r = get_risk_free(start=start)
+        else:
+            day = pd.Timestamp(asof).tz_localize(None).normalize()
+            # 지난 기간이라 캐시를 만료시키지 않는다. yfinance의 end는 그날을 포함하지 않는다
+            r = get_risk_free(start=(day - pd.Timedelta(days=30)).strftime("%Y-%m-%d"),
+                              end=(day + pd.Timedelta(days=1)).strftime("%Y-%m-%d"), max_age=None)
+            r = r[r.index <= day]
         return float(r.iloc[-1])
     except Exception:  # noqa: BLE001
         return default

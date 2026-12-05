@@ -16,6 +16,7 @@ import re
 import time
 import warnings
 from datetime import timedelta
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -113,6 +114,25 @@ def _download_chain(
     chain["asof"] = asof
     chain["quote_time"] = quote_time
     return chain[chain["T"] > 0].reset_index(drop=True)
+
+
+def load_snapshot(
+    path: str | Path,
+    min_days: float = 7,
+    max_days: float = 365,
+    target_days: Sequence[float] | None = None,
+) -> pd.DataFrame:
+    """저장된 스냅샷(snapshot_collector의 parquet)을 ``fetch_chain``과 같은 형식으로 읽는다.
+
+    스냅샷은 0-400일 전체 만기를 담고 있으므로, 시세 시각을 기준으로 ``select_expiries``를 다시 적용한다.
+    """
+    chain = pd.read_parquet(path)
+    if chain.empty:
+        raise DataUnavailableError(f"empty snapshot: {path}")
+    quote_time = pd.Timestamp(chain["quote_time"].iloc[0]).tz_convert(NY)
+    exp_str = chain["expiry"].dt.tz_convert(NY).dt.strftime("%Y-%m-%d")
+    keep = select_expiries(sorted(exp_str.unique()), quote_time, min_days, max_days, target_days)
+    return chain[exp_str.isin(keep)].reset_index(drop=True)
 
 
 def fetch_chain(

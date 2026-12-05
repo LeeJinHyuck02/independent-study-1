@@ -1,0 +1,77 @@
+# Alpaca Paper 모의운용 (하루 한 번). 외부 스케줄러(cron-job.org)가 장중 10:35 ET에 workflow_dispatch로 깨운다.
+# GitHub 예약 실행은 대부분 버려지므로(2026-12-01~05 관측: 실행률 약 12%) schedule은 두지 않는다.
+# 기록은 같은 저장소의 paper-trading 브랜치 paper/ 폴더에 쌓인다.
+# 필요한 저장소 Secrets: ALPACA_API_KEY, ALPACA_SECRET_KEY (Paper 계좌 키)
+name: paper-trade
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Compute and log the decision without placing orders"
+        type: boolean
+        default: false
+      force:
+        description: "Run even if today already has a (non-dry) run"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper-trade
+  cancel-in-progress: false
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install (engine dependencies only, same versions as local)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy==2.5.4 pandas==3.1.1 scipy==1.18.1 pyarrow==26.0.1 yfinance==1.8.0 alpaca-py==0.45.0
+          python -m pip install --no-deps -e .
+
+      - name: Check out the paper-trading branch into store/
+        run: |
+          if git ls-remote --exit-code --heads origin paper-trading; then
+            git fetch --depth=1 origin paper-trading
+            git worktree add store FETCH_HEAD
+          else
+            git worktree add --orphan -b paper-trading store
+          fi
+
+      - name: Trade
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          FORCE: ${{ inputs.force == true }}
+        run: |
+          args="--log-dir store/paper"
+          if [ "$DRY_RUN" = "true" ]; then args="$args --dry-run"; fi
+          if [ "$FORCE" = "true" ]; then args="$args --force"; fi
+          python -m mfin.live.paper_trader $args
+
+      - name: Commit and push the logs
+        if: always()
+        working-directory: store
+        run: |
+          mkdir -p paper
+          git add paper
+          if git diff --cached --quiet; then
+            echo "no new log rows"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "paper trade $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push origin HEAD:refs/heads/paper-trading
