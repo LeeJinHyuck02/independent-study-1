@@ -350,12 +350,15 @@ python -m mfin.backtest.bootstrap --config configs/main.toml
 pip install -e ".[live]"                                          # alpaca-py
 python -m mfin.live.paper_trader --dry-run                        # 주문 없이 계산·기록만 (results/paper/)
 python -m mfin.live.paper_trader                                  # 실제 Paper 주문
+git fetch origin paper-trading
+python -m mfin.live.paper_compare --ref origin/paper-trading      # 규칙별 사후 비교 (results/paper_compare/)
 ```
 
 - 키: 환경변수 `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` (로컬은 프로젝트 루트 `.env`, Actions는 저장소 Secrets). 코드는 paper 엔드포인트만 씁니다.
 - 절차: 장이 열려 있고 오늘 실행 기록이 없을 때만 동작합니다. 변동성은 SPX 옵션체인 → VIX → EWMA 순으로 정하고, 백테스트 proposed(VIX)가 냈을 비중도 `w_vix_*` 열에 함께 남깁니다.
 - 리밸런싱: max |목표 − 현재| > 2%p이면 모든 자산을 목표로 맞춥니다. 매도(수량) → 매수(금액) 순으로 10분 간격 3분할하고, 매수는 계좌 현금을 넘지 않게 줄입니다.
 - 슬리피지: 결정 시점 IEX 최근 체결가 대비 체결가 (bp, + = 불리).
+- 사후 비교: 매일 기록된 목표 비중에 리밸런싱 기준만 바꿔(2%p, 1%p, 0.5%p, 매일) 비용 0·실측 슬리피지·백테스트 비용으로 다시 계산하고, 실제 계좌·SPY와 나란히 둡니다. 결정 시각 가격은 yfinance 1분봉(약 30일만 제공)이라 `prices.csv`에 저장해 두고 다시 씁니다.
 
 ### 5. 오늘 기준 추천 (모듈 C)
 ```powershell
