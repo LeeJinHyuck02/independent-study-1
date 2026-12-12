@@ -1,9 +1,12 @@
-"""모듈 B 실험: Riccati 차원 확장, FDM 수렴, Merton 위험회피 비교, PINN 차원 확장, PI-DeepONet.
+"""모듈 B 실험: Riccati 차원 확장, FDM 수렴, Merton 위험회피 비교, 실제 상태의 QP 검증, 추천 예시,
+PINN 차원 확장, PI-DeepONet.
 
     python -m mfin.experiments.module_b --riccati      # n = 1..10, ODE vs 닫힌 해 (오차, 시간)
     python -m mfin.experiments.module_b --fdm          # n = 1, 2 격자 수렴표 + Richardson
     python -m mfin.experiments.module_b --merton       # 실데이터 한 시점, gamma in {2, 5, 10} (캐시/네트워크)
     python -m mfin.experiments.module_b --riccati --fdm --merton
+    python -m mfin.experiments.module_b --qp-real      # 실제 상태 360개에서 QP의 KKT 잔차와 풀이 시간
+    python -m mfin.experiments.module_b --example      # 한 시점의 추천 전체 (비중, 위험 보고, 체결 계획 vs TWAP)
     python -m mfin.experiments.module_b --pinn         # n = 1, 2, 3, 5, 10 PINN vs Riccati (CPU 약 1시간)
     python -m mfin.experiments.module_b --pinn --fast  # 반복 수를 줄인 빠른 확인
     python -m mfin.experiments.module_b --pinn --gate linear --seeds 1   # 기준해 없는 형태 (ablation)
@@ -332,17 +335,21 @@ def _plot_pinn_trajectory(t: np.ndarray, q_pinn: np.ndarray, q_exact: np.ndarray
 # -------------------------------------------------------------------------------- Merton
 
 
-def run_merton(out: Path, asof: str = "2025-12-31") -> pd.DataFrame:
-    from mfin.backtest.rolling import BacktestConfig, load_data
-    from mfin.engine.merton import merton_unconstrained, period_inputs, solve_mv_qp
-    from mfin.paths import CONFIG_DIR
+def _state_at(cfg, data, asof: str, with_volume: bool = False):
+    """asof 날짜 종가까지의 데이터로 추정한 시장 상태 (VIX 기간구조 입력, 백테스트와 같은 추정)."""
     from mfin.portfolio.estimators import estimate_state, vix_knots
 
-    cfg = BacktestConfig.from_toml(CONFIG_DIR / "main.toml")
-    data = load_data(cfg)
     i = int(np.searchsorted(data.prices.index, pd.Timestamp(asof), side="right"))
-    state = estimate_state(data.prices.iloc[:i], cfg.benchmark, float(data.rf.iloc[i - 1]),
-                           vix_knots(data.vix.iloc[i - 1]), cfg.est_cfg, vol_source="vix")
+    volume = data.volume.iloc[:i] if with_volume else None
+    return estimate_state(data.prices.iloc[:i], cfg.benchmark, float(data.rf.iloc[i - 1]),
+                          vix_knots(data.vix.iloc[i - 1]), cfg.est_cfg, volume=volume, vol_source="vix")
+
+
+def run_merton(out: Path, asof: str = "2025-12-31") -> pd.DataFrame:
+    from mfin.engine.merton import merton_unconstrained, period_inputs, solve_mv_qp
+
+    cfg, data = _backtest_setup()
+    state = _state_at(cfg, data, asof)
     m, S = period_inputs(state.coeffs, 0.0, cfg.horizon)
     rows = []
     for gamma in [2.0, 5.0, 10.0]:
@@ -359,6 +366,110 @@ def run_merton(out: Path, asof: str = "2025-12-31") -> pd.DataFrame:
     df.to_csv(out / "merton_gamma.csv", index=False)
     print(f"state as of {state.asof.date()}: sigma_fwd(1m) {state.diagnostics['sigma_fwd_1m']:.1%}", flush=True)
     return df
+
+
+# ----------------------------------------------------------- 엔진 검증: 실제 상태의 QP
+
+QP_GAMMAS = (2.0, 5.0, 10.0)
+
+
+def run_qp_real(out: Path, reps: int = 20, start: str = "2021-01-01", end: str = "2025-12-31") -> pd.DataFrame:
+    """실제 시장 상태에서 엔진 구간 QP의 KKT 잔차와 풀이 시간을 잰다.
+
+    [start, end]의 월초마다 백테스트와 같은 방법으로 상태 두 개(VIX 기간구조, EWMA)를 추정하고
+    gamma 세 개로 QP를 만든다 (2021-2025이면 60 x 2 x 3 = 360개). 시간은 문제마다 reps회 반복의 평균이다.
+    """
+    from mfin.deeponet.function_sampler import market_states
+
+    cfg, data = _backtest_setup()
+    coeffs, info = market_states(data, cfg, start, end)
+    rows = []
+    for c, (_, row) in zip(coeffs, info.iterrows()):
+        m, S = period_inputs(c, 0.0, cfg.horizon)
+        for g in QP_GAMMAS:
+            solve_mv_qp(m, S, g)  # 첫 호출의 준비 시간을 빼려고 한 번 먼저 푼다
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                res = solve_mv_qp(m, S, g)
+            rows.append({"date": row["date"], "source": row["source"], "gamma": g,
+                         "ms": 1e3 * (time.perf_counter() - t0) / reps, "kkt_max": max(res.kkt.values()),
+                         "budget_active": bool(res.budget_active), "n_held": int((res.pi > 0).sum()),
+                         "cash": float(1.0 - res.pi.sum())})
+    df = pd.DataFrame(rows)
+    df.to_csv(out / "qp_real_states.csv", index=False)
+
+    summary = {"problems": len(df), "kkt_max": df["kkt_max"].max(), "ms_median": df["ms"].median(),
+               "ms_p95": df["ms"].quantile(0.95), "ms_max": df["ms"].max(),
+               "budget_active_share": df["budget_active"].mean(),
+               **{f"n_held_{k}": int(v) for k, v in df["n_held"].value_counts().sort_index().items()}}
+    pd.Series(summary).to_csv(out / "qp_real_summary.csv", header=["value"], index_label="metric")
+    print(f"{len(df)} QPs: max KKT residual {summary['kkt_max']:.1e}, time median {summary['ms_median']:.3f} ms "
+          f"(p95 {summary['ms_p95']:.3f}, max {summary['ms_max']:.3f}), budget active {summary['budget_active_share']:.1%}",
+          flush=True)
+    print("assets held: " + ", ".join(f"{k}: {v}" for k, v in summary.items() if k.startswith("n_held_")), flush=True)
+    return df
+
+
+# ------------------------------------------------------- 한 시점의 추천 전체 (보고서 예시)
+
+
+def run_example(out: Path, asof: str = "2025-12-31", gamma: float = 5.0, aum: float = 1e6) -> pd.Series:
+    """한 시점의 추천(비중, 위험 보고, 체결 계획)을 실제 데이터로 계산한다.
+
+    run_merton과 같은 상태(VIX 입력)에 거래량을 더해, 전액 현금에서 목표 비중으로 옮기는 주문의
+    Almgren-Chriss 체결 계획을 만든다. 같은 주문을 13구간에 균등 분할(TWAP)한 비용도 같은 모형으로 잰다.
+    """
+    from mfin.portfolio.engine import recommend
+    from mfin.portfolio.execution import ExecutionConfig, impact_matrix, price_cov_daily, twap_schedule
+
+    cfg, data = _backtest_setup()
+    state = _state_at(cfg, data, asof, with_volume=True)
+    ec = ExecutionConfig()
+    t0 = time.perf_counter()
+    rec = recommend(state, gamma, horizon=cfg.horizon, aum=aum, exec_cfg=ec, put_hedge=True)
+    rec_ms = 1e3 * (time.perf_counter() - t0)
+    s, rk, tk = rec.schedule, rec.risk, state.tickers
+
+    cov = state.coeffs.mean_cov(0.0, cfg.horizon)
+    lam = impact_matrix(state.prices, np.sqrt(np.diag(cov) / ec.periods_per_year), state.adv_shares, ec.impact_eta)
+    tw = twap_schedule(s.q0, lam, price_cov_daily(state.prices, cov, ec.periods_per_year), s.phi,
+                       ec.horizon_days, ec.n_buckets)
+
+    # 구간 끝마다 남은 주문 (주, 그리고 전체 주문 대비 비율)
+    sched = pd.DataFrame(s.holdings, columns=tk)
+    traded = [t for k, t in enumerate(tk) if s.q0[k] != 0]
+    for k, t in enumerate(tk):
+        if s.q0[k] != 0:
+            sched[f"{t}_frac"] = s.holdings[:, k] / s.q0[k]
+    sched.insert(0, "t_day", s.times)
+    sched.to_csv(out / "example_schedule.csv", index=False)
+
+    notional = float(np.abs(s.q0 * state.prices).sum())
+    summary = {
+        "asof": str(state.asof.date()), "gamma": gamma, "aum": aum, "vol_source": state.vol_source,
+        **{f"weight_{t}": w for t, w in rec.weights.items()},
+        **{f"order_shares_{t}": q for t, q in zip(tk, s.q0)},
+        **{f"impact_lambda_{t}": lam[k, k] for k, t in enumerate(tk)},
+        **{f"kappa_{k + 1}": v for k, v in enumerate(np.sort(s.kappa))},
+        **{f"remaining_after_bucket1_{t}": sched[f"{t}_frac"].iloc[1] for t in traded},
+        "phi": s.phi, "order_notional": notional,
+        "ac_impact_cost": s.impact_cost, "ac_risk_penalty": s.risk_penalty, "ac_objective": s.expected_cost,
+        "ac_impact_bp": 1e4 * s.impact_cost / notional,
+        "twap_impact_cost": tw.impact_cost, "twap_risk_penalty": tw.risk_penalty, "twap_objective": tw.expected_cost,
+        "vol_ann": rk.vol_ann, "excess_ret_ann": rk.excess_ret_ann, "var95_1d": rk.var95_1d, "cvar95_1d": rk.cvar95_1d,
+        "beta_p": rk.beta_p, **{f"risk_contrib_{t}": v for t, v in zip(tk, rk.risk_contrib)},
+        "put_cost_nav": rk.put_hedge["cost"] if rk.put_hedge else np.nan, "recommend_ms": rec_ms,
+    }
+    out_s = pd.Series(summary)
+    out_s.to_csv(out / "example_summary.csv", header=["value"], index_label="metric")
+    print(f"as of {summary['asof']}, gamma={gamma:g}, AUM ${aum:,.0f}: weights "
+          + ", ".join(f"{t} {w:.1%}" for t, w in rec.weights.items() if w > 0), flush=True)
+    print(f"order ${notional:,.0f}; kappa {np.round(np.sort(s.kappa), 2).tolist()} per day; "
+          f"AC impact ${s.impact_cost:.2f} ({summary['ac_impact_bp']:.3f} bp), risk ${s.risk_penalty:.2f}; "
+          f"TWAP impact ${tw.impact_cost:.2f}, risk ${tw.risk_penalty:.2f}", flush=True)
+    print(f"risk: vol {rk.vol_ann:.2%}, 1-day VaR95 {rk.var95_1d:.2%}, CVaR95 {rk.cvar95_1d:.2%}, beta {rk.beta_p:.2f}",
+          flush=True)
+    return out_s
 
 
 # ------------------------------------------------------------------------------- PI-DeepONet (B1)
@@ -624,6 +735,8 @@ def main() -> None:
     ap.add_argument("--riccati", action="store_true")
     ap.add_argument("--fdm", action="store_true")
     ap.add_argument("--merton", action="store_true")
+    ap.add_argument("--qp-real", action="store_true", help="engine QP accuracy and speed on 2021-2025 market states")
+    ap.add_argument("--example", action="store_true", help="full recommendation at one date (risk report, schedule)")
     ap.add_argument("--pinn", action="store_true", help="PINN dimension-scaling experiment (slow)")
     ap.add_argument("--dims", default=",".join(map(str, DIMS)), help="comma-separated n for --pinn")
     ap.add_argument("--seeds", type=int, default=3, help="network seeds per n for --pinn")
@@ -634,8 +747,8 @@ def main() -> None:
     ap.add_argument("--retrain", action="store_true", help="retrain the DeepONet even if a saved model exists")
     ap.add_argument("--out", type=Path, default=RESULTS_DIR / "module_b")
     args = ap.parse_args()
-    if not (args.riccati or args.fdm or args.merton or args.pinn or args.deeponet):
-        ap.error("choose at least one of --riccati, --fdm, --merton, --pinn, --deeponet")
+    if not (args.riccati or args.fdm or args.merton or args.qp_real or args.example or args.pinn or args.deeponet):
+        ap.error("choose at least one of --riccati, --fdm, --merton, --qp-real, --example, --pinn, --deeponet")
     args.out.mkdir(parents=True, exist_ok=True)
     if args.riccati:
         print("\n=== Riccati: ODE vs closed form ===", flush=True)
@@ -646,6 +759,12 @@ def main() -> None:
     if args.merton:
         print("\n=== Merton: risk aversion ===", flush=True)
         run_merton(args.out)
+    if args.qp_real:
+        print("\n=== Engine QP on real market states ===", flush=True)
+        run_qp_real(args.out)
+    if args.example:
+        print("\n=== Full recommendation example ===", flush=True)
+        run_example(args.out)
     if args.pinn:
         print("\n=== PINN dimension scaling ===", flush=True)
         dims = [int(d) for d in args.dims.split(",") if d.strip()]

@@ -1,0 +1,10 @@
+metric,value
+quotes,3042
+share_mid,0.9960552268244576
+share_last,0.0039447731755424065
+expiries,9
+horizon,0.08333333333333333
+atm_mean_vol,0.14868020685650823
+vix_date,2026-12-02
+vix_mean_vol,0.1842006017140424
+weight_ratio_vix_over_atm,0.6515147077436167

@@ -214,6 +214,9 @@ python -m mfin.experiments.module_a --live --fast
 
 # [실험 2, 저장된 장중 스냅샷] 주말·장외에는 Yahoo가 호가를 지우므로 수집해 둔 체인을 쓴다 (약 18분)
 python -m mfin.experiments.module_a --live --snapshot data_cache/snapshots/SPX_20261202.parquet
+
+# 저장된 live_* 결과의 요약만 다시 만들기 (학습 없음): 시세 출처 비율, 1개월 평균 변동성 ATM 대 VIX
+python -m mfin.experiments.module_a --summarize                     # results/module_a/live_*/vol_summary.csv
 ```
 
 `--snapshot`을 주면 무위험금리와 VIX 기간구조도 시세 날짜 기준으로 맞춥니다. 2026-12-02 11:45 ET 스냅샷(OTM 호가 3,042개 중 3,030개가 매수·매도 중간가) 결과는 `results/module_a/live_20261202/`에 있습니다.
@@ -419,6 +422,10 @@ python -m mfin.portfolio.engine --gamma 5 --aum 1e6 --put-hedge   # 보호적 �
 # 엔진: Riccati 차원 확장, FDM 수렴, Merton γ 비교 (1분 이내)
 python -m mfin.experiments.module_b --riccati --fdm --merton
 # 결과: results/module_b/ (riccati_scaling.csv, fdm_convergence.csv/png, merton_gamma.csv, riccati_trajectories.png)
+
+# 엔진 검증: 2021-2025 실제 상태 360개에서 QP의 KKT 잔차·풀이 시간, 한 시점(2025-12-31)의 추천 전체
+python -m mfin.experiments.module_b --qp-real --example
+# 결과: qp_real_states.csv, qp_real_summary.csv, example_summary.csv(비중·위험 보고·AC 대 TWAP 비용), example_schedule.csv
 
 # [연구] B2 PINN 차원 확장: n = 1, 2, 3, 5, 10 × seed 3개 (CPU 약 70분)
 python -m mfin.experiments.module_b --pinn

@@ -3,6 +3,7 @@
     python -m mfin.experiments.module_a --synthetic [--fast]
     python -m mfin.experiments.module_a --live [--fast] [--n-pinn 5]
     python -m mfin.experiments.module_a --live --snapshot data_cache/snapshots/SPX_20261202.parquet
+    python -m mfin.experiments.module_a --summarize results/module_a/live_20261202
 
 --synthetic : 참값 sigma = 0.2, 만기 0.1 / 0.5 / 1.0. 만기마다 다음을 비교한다.
               PINN(학습형 기준해), PINN(고정 기준해, sigma는 PDE로만 정해짐),
@@ -11,6 +12,8 @@
               선도변동성 곡선(Brent, PINN, VIX).
               --snapshot을 주면 지금 받는 대신 저장된 장중 스냅샷을 쓰고, 무위험금리와 VIX 기간구조도
               시세 날짜 기준으로 맞춘다 (주말·장외에는 Yahoo가 호가를 지워 지금 받은 체인은 쓸 수 없다).
+--summarize : 저장된 live_* 결과에서 vol_summary.csv(시세 출처 비율, 1개월 평균 변동성 ATM 대 VIX)만
+              다시 만든다 (학습 없음). --live도 끝에 같은 요약을 저장한다.
 결과(CSV + PNG)는 results/module_a/<synthetic | live_YYYYMMDD>/에 저장한다.
 """
 
@@ -24,7 +27,13 @@ import pandas as pd
 
 from mfin.engine.bs_analytic import black_call
 from mfin.engine.implied_vol import fit_constant_vol, smile
-from mfin.engine.vol_term import DEFAULT_SENSORS, forward_vol_curve, term_structure, vix_forward_vol_curve
+from mfin.engine.vol_term import (
+    DEFAULT_SENSORS,
+    forward_variance_knots,
+    forward_vol_curve,
+    term_structure,
+    vix_forward_vol_curve,
+)
 from mfin.experiments import _plot
 from mfin.paths import RESULTS_DIR
 from mfin.pinn.bs_inverse import (
@@ -148,6 +157,50 @@ def _pick(n_total: int, n: int) -> list[int]:
 
 
 LIVE_TARGET_DAYS = [7, 14, 30, 60, 90, 120, 180, 270, 365]
+
+
+def mean_vol(taus, sigmas, horizon: float) -> float:
+    """만기별 변동성 (taus, sigmas)으로 만든 구간상수 선도분산의 [0, horizon] 평균의 제곱근.
+
+    총분산은 마디 사이에서 선형이고 마지막 마디 이후에는 마지막 선도분산으로 늘어난다 (엔진과 같은 규약).
+    """
+    knots, fwd_var = forward_variance_knots(taus, sigmas)
+    total = np.concatenate([[0.0], np.cumsum(fwd_var * np.diff(knots))])
+    j = int(np.clip(np.searchsorted(knots, horizon, side="right") - 1, 0, len(fwd_var) - 1))
+    return float(np.sqrt((total[j] + fwd_var[j] * (horizon - knots[j])) / horizon))
+
+
+def summarize_live(out: Path, horizon: float = 1 / 12) -> pd.Series:
+    """저장된 live_YYYYMMDD 결과의 요약 (학습 없이 다시 만들 수 있다).
+
+    - 시세 출처: 매수·매도 호가 중간값과 체결가의 비율 (장 마감 후 체인은 대부분 체결가다)
+    - 투자 기간 [0, horizon]의 평균 변동성: ATM 기간구조 대 같은 날(시세 날짜) VIX 기간구조.
+      VIX는 외가격 옵션 전체로 복제한 분산 스왑 가격이라 스큐가 있으면 ATM보다 크다.
+    """
+    from mfin.data.vix_term import latest_vix_term
+
+    sm = pd.read_csv(out / "smile.csv")
+    ts = pd.read_csv(out / "term_structure.csv")
+    ok = ts["atm_iv"].notna()
+    src = sm["price_source"].value_counts()
+    s = {"quotes": len(sm), "share_mid": src.get("mid", 0) / len(sm), "share_last": src.get("last", 0) / len(sm),
+         "expiries": len(ts), "horizon": horizon,
+         "atm_mean_vol": mean_vol(ts.loc[ok, "T"], ts.loc[ok, "atm_iv"], horizon)}
+    asof = pd.Timestamp(out.name.removeprefix("live_"))
+    try:
+        vix = latest_vix_term(asof=asof)
+        s["vix_date"] = str(vix.name.date())
+        s["vix_mean_vol"] = mean_vol(vix.index.to_numpy(dtype=float), vix.to_numpy(dtype=float), horizon)
+        # 무제약 Merton 비중은 분산에 반비례하므로, VIX 입력의 위험자산 비중은 ATM 입력의 이 배수가 된다
+        s["weight_ratio_vix_over_atm"] = (s["atm_mean_vol"] / s["vix_mean_vol"]) ** 2
+    except Exception as e:  # noqa: BLE001
+        print(f"VIX term structure unavailable: {e!r}")
+    summary = pd.Series(s)
+    summary.to_csv(out / "vol_summary.csv", header=["value"], index_label="metric")
+    print(f"{out.name}: {s['quotes']} OTM quotes ({s['share_mid']:.1%} mid), mean vol over {horizon:.4g}y: "
+          f"ATM {s['atm_mean_vol']:.2%}" + (f", VIX {s['vix_mean_vol']:.2%}" if "vix_mean_vol" in s else ""),
+          flush=True)
+    return summary
 
 
 def run_live(out_root: Path, fast: bool, n_pinn: int = 5, ticker: str = "^SPX",
@@ -276,6 +329,7 @@ def run_live(out_root: Path, fast: bool, n_pinn: int = 5, ticker: str = "^SPX",
     if len(comp):
         print("\n" + comp.to_string(index=False))
     print("\n" + fwd_df.to_string(index=False))
+    summarize_live(out)
     print(f"\nsaved to {out}")
     return comp
 
@@ -289,14 +343,19 @@ def main() -> None:
     ap.add_argument("--ticker", default="^SPX")
     ap.add_argument("--snapshot", type=Path, default=None,
                     help="saved option-chain snapshot (parquet) to use in --live instead of downloading now")
+    ap.add_argument("--summarize", nargs="*", type=Path, metavar="LIVE_DIR", default=None,
+                    help="rebuild vol_summary.csv of saved live_* folders without training (default: all under --out)")
     ap.add_argument("--out", type=Path, default=RESULTS_DIR / "module_a")
     args = ap.parse_args()
-    if not (args.synthetic or args.live):
-        ap.error("choose --synthetic and/or --live")
+    if not (args.synthetic or args.live or args.summarize is not None):
+        ap.error("choose --synthetic, --live and/or --summarize")
     if args.synthetic:
         run_synthetic(args.out / "synthetic", args.fast)
     if args.live:
         run_live(args.out, args.fast, args.n_pinn, args.ticker, args.snapshot)
+    if args.summarize is not None:
+        for d in args.summarize or sorted(args.out.glob("live_*")):
+            summarize_live(d)
 
 
 if __name__ == "__main__":

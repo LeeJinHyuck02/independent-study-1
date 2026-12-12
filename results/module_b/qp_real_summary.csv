@@ -1,0 +1,11 @@
+metric,value
+problems,360.0
+kkt_max,5.551115123125783e-17
+ms_median,0.6152149988338351
+ms_p95,1.5176439972128721
+ms_max,2.0308850042056292
+budget_active_share,0.19722222222222222
+n_held_1,20.0
+n_held_2,188.0
+n_held_3,141.0
+n_held_4,11.0
