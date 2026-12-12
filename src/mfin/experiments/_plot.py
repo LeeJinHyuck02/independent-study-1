@@ -22,12 +22,13 @@ TEXT_2 = "#52514e"
 GRID = "#e4e3df"
 
 
-def setup() -> None:
+def setup(surface: str = SURFACE) -> None:
+    """공통 스타일을 적용한다. 보고서(흰 종이)에 넣는 그림은 ``surface="#ffffff"``로 부른다."""
     plt.rcParams.update(
         {
-            "figure.facecolor": SURFACE,
-            "axes.facecolor": SURFACE,
-            "savefig.facecolor": SURFACE,
+            "figure.facecolor": surface,
+            "axes.facecolor": surface,
+            "savefig.facecolor": surface,
             "axes.edgecolor": GRID,
             "axes.labelcolor": TEXT_2,
             "axes.titlecolor": TEXT,
