@@ -124,16 +124,17 @@ def plan_orders(target: pd.Series, equity: float, qty: dict[str, float], value: 
 
 
 def slice_order(order: dict, k: int, n: int) -> dict:
-    """주문을 n등분한 k번째 조각 (누적 내림으로 나눠 합이 원래 주문과 같다)."""
+    """주문을 n등분한 k번째 조각.
+
+    수량은 10^-6주, 금액은 1센트를 정수 단위로 삼아 나눈다. 전체를 먼저 그 단위로 내림한 뒤(U)
+    k번째 조각을 floor(U(k+1)/n) - floor(Uk/n)로 정하므로, 조각의 합은 정확히 U이고 원래 주문을 넘지 않는다.
+    (예전에는 마지막 조각을 소수 6자리에서 반올림해서, 보유 수량이 9자리일 때 1e-6주를 더 팔려다 거부됐다.)
+    """
     out = dict(order)
-    if order["qty"] is not None:
-        q, nd = order["qty"], 6
-        out["qty"] = round(_floor(q * (k + 1) / n, nd) - _floor(q * k / n, nd), nd) if k < n - 1 else \
-            round(q - _floor(q * k / n, nd), nd)
-    else:
-        a = order["notional"]
-        out["notional"] = round(_floor(a * (k + 1) / n, 2) - _floor(a * k / n, 2), 2) if k < n - 1 else \
-            round(a - _floor(a * k / n, 2), 2)
+    key, nd = ("qty", 6) if order["qty"] is not None else ("notional", 2)
+    m = 10**nd
+    units = math.floor(order[key] * m + 1e-6)  # 1e-6 단위는 부동소수 오차만 흡수한다 (실제 자릿수보다 훨씬 작다)
+    out[key] = (units * (k + 1) // n - units * k // n) / m
     return out
 
 

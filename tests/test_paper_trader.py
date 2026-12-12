@@ -81,6 +81,22 @@ def test_slices_sum_to_the_order():
     assert sum(pt.slice_order(a, k, 3)["notional"] for k in range(3)) == pytest.approx(1000.01, abs=1e-9)
 
 
+@pytest.mark.parametrize("held", [156.335537656, 52.111846656, 17.370615656, 1.000000999, 0.000002])
+def test_full_exit_slices_never_exceed_holdings(held):
+    """보유 수량이 9자리일 때 전량 매도 조각의 합이 보유량을 넘으면 마지막 조각이 거부된다.
+
+    2026-12-09~11 모의운용에서 XLF 마지막 조각이 "insufficient qty"로 세 번 거부된 경우의 수치다.
+    """
+    order = {"symbol": "XLF", "side": "sell", "qty": held, "notional": None}
+    parts = [pt.slice_order(order, k, 3)["qty"] for k in range(3)]
+    sold = 0.0
+    for p in parts:
+        assert p >= 0 and p == round(p, 6)  # 소수 6자리 이하
+        sold += p
+        assert sold <= held + 1e-12  # 어느 시점에도 보유량을 넘지 않는다
+    assert held - sold < 1e-6  # 남는 것은 1e-6주 미만
+
+
 def test_buys_are_scaled_to_available_cash(tmp_path):
     # 목표 합 100%: 현금 여유분 때문에 매수 금액이 줄어도 현금이 음수가 되지 않는다
     b = FakeBroker(PRICES, 1e5)
