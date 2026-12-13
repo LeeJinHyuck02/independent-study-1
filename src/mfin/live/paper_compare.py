@@ -33,6 +33,7 @@ orders.csv의 체결 수량과 decisions.csv·equity.csv의 현금으로 날짜�
 - summary.csv: 규칙 × 비용별 거래일 수, 거래 금액, 비용, 최종 평가액, 수익률 (+ 실제 계좌, 벤치마크)
 - nav.csv: 날짜별 종가 평가액 (규칙 × 비용별 시뮬레이션, 실제 계좌, 벤치마크)
 - decisions.csv: 규칙별 결정 시각의 최대 비중 차이, 거래 여부, 거래 금액
+- execution.csv: 날짜별 주문·체결 수, 체결 지연, 도착가 대비 실행 손실 = 분할 대기(delay) + 체결(fill)
 - prices.csv: 결정 시각 가격과 종가
 """
 
@@ -114,6 +115,48 @@ def measured_cost(orders: pd.DataFrame) -> float:
         return 0.0
     w = f["filled_usd"]
     return max(float((w * f["slippage_bp"].astype(float)).sum() / w.sum()) * 1e-4, 0.0)
+
+
+def execution_summary(orders: pd.DataFrame) -> pd.DataFrame:
+    """날짜별(+ 마지막 행 total) 주문·체결 수, 체결 지연, 실행 손실(implementation shortfall)의 분해.
+
+    기준가는 그날 그 종목의 첫 조각을 넣을 때의 가격(도착가 p_0)이다. 체결 i(부호 s_i: 매수 +1, 매도 −1,
+    수량 q_i, 체결가 f_i, 그 조각을 넣을 때의 가격 p_k)의 손실(+ = 불리)은
+        s_i q_i (f_i − p_0) = s_i q_i (p_k − p_0)   [delay: 분할 대기 동안의 가격 변화]
+                            + s_i q_i (f_i − p_k)   [fill: 주문 시점 가격 대비 체결가, orders.csv의 slippage_bp]
+    bp 값은 그날 체결 금액으로 나눈 것이다. 체결되지 않은 주문(거부·오류)은 not_filled로만 센다.
+    """
+    cols = ["date", "orders", "filled", "not_filled", "traded_usd", "delay_usd", "fill_usd", "shortfall_usd",
+            "delay_bp", "fill_bp", "shortfall_bp", "fill_latency_median_s", "fill_latency_max_s"]
+    if orders.empty or "status" not in orders:
+        return pd.DataFrame(columns=cols)
+    live = orders[orders["status"].astype(str) != "dry-run"]
+    if "slice" in live:
+        live = live[live["slice"] >= 0]
+    p0 = (live.sort_values("slice").groupby(["date", "symbol"])["decision_price"].first()
+          if "slice" in live else live.groupby(["date", "symbol"])["decision_price"].first())
+    f = fills_of(live)
+    sgn_q = f["signed"]
+    pk = f["decision_price"].astype(float)
+    arrival = pd.Series([p0[(d, s)] for d, s in zip(f["date"], f["symbol"])], index=f.index, dtype=float)
+    f = f.assign(delay_usd=sgn_q * (pk - arrival), fill_usd=sgn_q * (f["filled_avg_price"].astype(float) - pk))
+    lat = (pd.to_datetime(f["filled_at"], format="ISO8601", utc=True)
+           - pd.to_datetime(f["submitted_at"], format="ISO8601", utc=True)).dt.total_seconds()
+    f = f.assign(latency=lat)
+
+    def row(key: str, o: pd.DataFrame, g: pd.DataFrame) -> dict:
+        usd = float(g["filled_usd"].sum())
+        delay, fill = float(g["delay_usd"].sum()), float(g["fill_usd"].sum())
+        bp = (lambda x: x / usd * 1e4) if usd > 0 else (lambda x: np.nan)
+        return {"date": key, "orders": len(o), "filled": len(g), "not_filled": len(o) - len(g), "traded_usd": usd,
+                "delay_usd": delay, "fill_usd": fill, "shortfall_usd": delay + fill, "delay_bp": bp(delay),
+                "fill_bp": bp(fill), "shortfall_bp": bp(delay + fill),
+                "fill_latency_median_s": float(g["latency"].median()) if len(g) else np.nan,
+                "fill_latency_max_s": float(g["latency"].max()) if len(g) else np.nan}
+
+    rows = [row(day, o, f[f["date"] == day]) for day, o in live.groupby("date", sort=True)]
+    rows.append(row("total", live, f))
+    return pd.DataFrame(rows, columns=cols)
 
 
 # ------------------------------------------------------------------------------- 시뮬레이션
@@ -379,6 +422,13 @@ def _report(res: dict[str, pd.DataFrame], d: pd.DataFrame, costs: dict[str, floa
         live_trade = _is_true(d["rebalance"]).to_numpy()
         print(f"simulated {ref['rule'].iloc[0]} trades on the same days as the live account: "
               f"{int((sim_trade == live_trade).sum())}/{len(live_trade)} decisions", flush=True)
+    ex = res.get("execution")
+    if ex is not None and len(ex):
+        t = ex.iloc[-1]
+        print(f"execution: {int(t['filled'])}/{int(t['orders'])} orders filled, ${t['traded_usd']:,.0f} traded; "
+              f"shortfall vs arrival ${t['shortfall_usd']:+,.2f} ({t['shortfall_bp']:+.2f} bp) = "
+              f"delay ${t['delay_usd']:+,.2f} ({t['delay_bp']:+.2f} bp) + fill ${t['fill_usd']:+,.2f} "
+              f"({t['fill_bp']:+.2f} bp); fill latency median {t['fill_latency_median_s']:.1f} s", flush=True)
 
 
 def main() -> int:
@@ -401,6 +451,7 @@ def main() -> int:
     costs = {"0": 0.0, "measured": measured_cost(logs["orders"]), "backtest": cfg.cost_bps * 1e-4}
     res = compare(d, logs["orders"], logs["equity"], px_dec, px_close,
                   thresholds=[float(x) for x in args.thresholds.split(",")], costs=costs, benchmark=cfg.benchmark)
+    res["execution"] = execution_summary(logs["orders"])
     for name, df in res.items():
         df.to_csv(args.out / f"{name}.csv", index=name == "nav")
     _report(res, d, costs)

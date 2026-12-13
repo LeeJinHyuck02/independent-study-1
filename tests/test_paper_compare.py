@@ -83,6 +83,36 @@ def test_measured_cost_is_dollar_weighted_and_floored_at_zero():
     assert pc.measured_cost(orders) == 0.0
 
 
+def test_execution_summary_splits_shortfall_into_delay_and_fill():
+    # 하루 두 조각: 매수 A(도착가 100 -> 둘째 조각 101), 매도 B(50 -> 49). 셋째 행은 거부, 넷째 행은 dry-run.
+    orders = pd.DataFrame({
+        "date": ["2026-12-07"] * 5 + ["2026-12-05"], "slice": [0, 0, 1, 1, 1, -1],
+        "symbol": ["A", "B", "A", "B", "B", "A"], "side": ["buy", "sell", "buy", "sell", "sell", "buy"],
+        "decision_price": [100.0, 50.0, 101.0, 49.0, 49.0, 99.0],
+        "status": ["filled", "filled", "filled", "filled", "error: insufficient qty", "dry-run"],
+        "filled_qty": [10.0, 20.0, 10.0, 20.0, 0.0, np.nan],
+        "filled_avg_price": [100.1, 49.9, 101.0, 49.1, np.nan, np.nan],
+        "submitted_at": ["2026-12-07T15:36:00Z"] * 2 + ["2026-12-07T15:46:00Z"] * 3 + [np.nan],
+        "filled_at": ["2026-12-07T15:36:02Z", "2026-12-07T15:36:04Z", "2026-12-07T15:46:01Z",
+                      "2026-12-07T15:46:03Z", np.nan, np.nan],
+        "slippage_bp": [10.0, 20.0, 0.0, -20.4, np.nan, np.nan],
+    })
+    ex = pc.execution_summary(orders)
+    assert list(ex["date"]) == ["2026-12-07", "total"]  # dry-run 날짜는 빠진다
+    day = ex.iloc[0]
+    assert (day["orders"], day["filled"], day["not_filled"]) == (5, 4, 1)
+    # delay: 매수 A 10주 × (101 − 100) + 매도 B −20주 × (49 − 50) = 10 + 20 (둘 다 불리)
+    assert day["delay_usd"] == pytest.approx(30.0)
+    # fill: A 10×0.1 + 10×0 = 1, B −20×(49.9 − 50) − 20×(49.1 − 49) = 2 − 2 = 0
+    assert day["fill_usd"] == pytest.approx(1.0)
+    assert day["shortfall_usd"] == pytest.approx(31.0)
+    usd = 10 * 100.1 + 20 * 49.9 + 10 * 101.0 + 20 * 49.1
+    assert day["traded_usd"] == pytest.approx(usd)
+    assert day["shortfall_bp"] == pytest.approx(31.0 / usd * 1e4)
+    assert (day["fill_latency_median_s"], day["fill_latency_max_s"]) == (2.5, 4.0)
+    assert ex.iloc[1][["orders", "shortfall_usd"]].tolist() == pytest.approx([5, 31.0])
+
+
 def test_compare_lists_rules_actual_and_benchmark():
     dec, orders, equity = _logs()
     d = pc.live_decisions(dec)
