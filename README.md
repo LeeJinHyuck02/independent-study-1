@@ -318,7 +318,8 @@ python -m mfin.backtest.rolling --config configs/main.toml --strategies equal_we
   ```
 - 최종 보고서 4절의 그림(PDF)과 국면별 표는 저장된 결과만 읽어 따로 만듭니다(백테스트 재실행 없음).
   ```powershell
-  python -m mfin.backtest.report_figures   # → results/backtest/report/ nav_main.pdf, vol_weights.pdf, regime_nav.pdf, regime_table.csv
+  python -m mfin.backtest.drawdowns        # → results/backtest/drawdowns/ 하락 구간별 손실, 고정 비중 비교, MDD 차이 부트스트랩 (저장된 2006–2025 결과 사용)
+  python -m mfin.backtest.report_figures   # → results/backtest/report/ 보고서 그림(PDF)와 vol_weights.csv, regime_table.csv
   ```
 
 #### Ablation: γ, 운용자산 × 체결 방식, 리밸런싱 주기
