@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mfin.backtest.drawdowns import bootstrap_mdd, episode_table, episodes, fixed_mix, longest_underwater
+from mfin.backtest.drawdowns import (bootstrap_mdd, episode_table, episodes, exposure_and_mix, fixed_mix,
+                                     longest_underwater)
 
 
 def _series(x):
@@ -21,6 +22,23 @@ def test_fixed_mix_limits_and_one_period():
     assert np.allclose(daily, np.cumprod(1 + 0.4 * r + 0.6 * rf))
     # 한 번만 맞추면 두 자산을 사서 보유한 것과 같다
     assert np.allclose(fixed_mix(r, rf, dates, 0.4), 0.4 * np.cumprod(1 + r) + 0.6 * np.cumprod(1 + rf))
+
+
+def test_exposure_and_mix_changes_one_factor_at_a_time():
+    rng = np.random.default_rng(1)
+    spy = _series(0.01 * rng.normal(size=40))
+    rf = _series(np.full(40, 1e-4))
+    ret = pd.DataFrame({"A": 2.0 * spy, "B": _series(0.01 * rng.normal(size=40))})
+    dates = spy.index[[0, 20]]
+    # 노출이 일정하면 조절 효과가 없고, 노출이 0인 달이 있어도 계산된다
+    flat = exposure_and_mix(ret, spy, rf, pd.DataFrame({"A": [0.1, 0.3], "B": [0.3, 0.1]}, index=dates))
+    assert np.allclose(flat["fixed_spy"], flat["timed_spy"]) and np.allclose(flat["fixed_assets"], flat["timed_assets"])
+    assert np.allclose(flat["fixed_spy"], fixed_mix(spy, rf, dates, 0.4))
+    # 구성이 벤치마크와 같으면 구성 효과가 없다
+    same = exposure_and_mix(pd.DataFrame({"A": spy, "B": spy}), spy, rf,
+                            pd.DataFrame({"A": [0.5, 0.0], "B": [0.1, 0.0]}, index=dates))
+    assert np.allclose(same["timed_spy"], same["timed_assets"])
+    assert same["timed_spy"].iloc[-1] == pytest.approx(same["timed_spy"].iloc[20] * (1 + 1e-4) ** 19)
 
 
 def test_episodes_need_recovery():

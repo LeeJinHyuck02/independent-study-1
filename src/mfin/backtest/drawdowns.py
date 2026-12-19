@@ -7,7 +7,10 @@
 현금이 많은 전략은 낙폭이 작은 것이 당연하다. 그래서 제안 전략의 MDD를 두 부분으로 나눈다.
 
     SPY -> 고정 비중      : 평균 노출이 낮은 효과
-    고정 비중 -> 제안     : 노출을 시장 상태에 따라 바꾼 효과
+    고정 비중 -> 제안     : 노출을 시장 상태에 따라 바꾼 효과 + SPY 대신 섹터 ETF를 보유한 효과
+
+두 번째 차이는 노출 조절(고정/제안의 경로)과 자산 구성(SPY/제안의 섹터 비율)을 하나씩만 바꾼 두 중간
+포트폴리오로 다시 나눈다(decomposition.csv). 나누는 순서에 따라 몫이 조금 달라지므로 두 순서를 모두 본다.
 
 고정 비중은 SPY를 일정한 비율(제안의 평균 노출 또는 제안과 변동성이 같아지는 비율)로, 나머지를 현금으로 두고
 제안과 같은 날 리밸런싱하는 전략이다. 비율은 사후에 정한 값이고 거래비용은 0으로 둔다(비교 대상에 유리하다).
@@ -18,6 +21,7 @@
 - yearly.csv      연도별 MDD
 - bootstrap.csv   같은 날짜로 재표본한 경로에서 제안과 비교 대상의 MDD 차이
 - fixed_mix.csv   평균 노출이 같은 고정 비중의 순자산 (그림용)
+- decomposition.csv  노출(고정/조절) x 자산 구성(SPY/섹터) 네 가지의 성과 (모두 비용 0)
 """
 
 from __future__ import annotations
@@ -39,17 +43,42 @@ BENCH = "spy_buyhold"
 MIX, MIX_VOL = "fixed_exposure", "fixed_vol"
 
 
+def rebalanced(ret: pd.DataFrame, rf_ret: pd.Series, weights: pd.DataFrame) -> pd.Series:
+    """``weights``의 날짜마다 종가에 그 비중으로 맞추고(나머지 현금) 그 사이에는 거래하지 않는 순자산 (비용 0)."""
+    rows = dict(zip(weights.index, weights[ret.columns].to_numpy(dtype=float)))
+    held, cash, out = np.zeros(ret.shape[1]), 1.0, []
+    for t, r, rf in zip(ret.index, ret.to_numpy(dtype=float), rf_ret.to_numpy(dtype=float)):
+        held, cash = held * (1.0 + r), cash * (1.0 + rf)
+        v = held.sum() + cash
+        if t in rows:
+            held, cash = rows[t] * v, (1.0 - rows[t].sum()) * v
+        out.append(v)
+    return pd.Series(out, index=ret.index)
+
+
 def fixed_mix(bench_ret: pd.Series, rf_ret: pd.Series, dates: pd.DatetimeIndex, weight: float) -> pd.Series:
     """벤치마크 ``weight``, 나머지 현금. ``dates``의 종가에 비율을 맞추고 그 사이에는 거래하지 않는다 (비용 0)."""
-    days = set(dates)
-    risky, cash, out = 0.0, 1.0, []
-    for t, rb, rf in zip(bench_ret.index, bench_ret.to_numpy(), rf_ret.to_numpy()):
-        risky, cash = risky * (1.0 + rb), cash * (1.0 + rf)
-        v = risky + cash
-        if t in days:
-            risky, cash = weight * v, (1.0 - weight) * v
-        out.append(v)
-    return pd.Series(out, index=bench_ret.index)
+    return rebalanced(bench_ret.to_frame(BENCH), rf_ret, pd.DataFrame({BENCH: weight}, index=dates))
+
+
+def exposure_and_mix(asset_ret: pd.DataFrame, bench_ret: pd.Series, rf_ret: pd.Series, target: pd.DataFrame
+                     ) -> pd.DataFrame:
+    """목표 비중 ``target``을 노출(비중의 합)과 구성(합으로 나눈 비율)으로 나눠 하나씩만 남긴 순자산 네 가지.
+
+    fixed_spy   : 노출 = 평균, 구성 = 벤치마크 (고정 비중)
+    timed_spy   : 노출 = target의 경로, 구성 = 벤치마크
+    fixed_assets: 노출 = 평균, 구성 = target의 비율
+    timed_assets: target 그대로
+    """
+    e = target.sum(axis=1)
+    mix = target.div(e.where(e > 0), axis=0).fillna(0.0)
+    bench = bench_ret.to_frame(BENCH)
+    return pd.DataFrame({
+        "fixed_spy": fixed_mix(bench_ret, rf_ret, target.index, float(e.mean())),
+        "timed_spy": rebalanced(bench, rf_ret, e.to_frame(BENCH)),
+        "fixed_assets": rebalanced(asset_ret[target.columns], rf_ret, mix * e.mean()),
+        "timed_assets": rebalanced(asset_ret[target.columns], rf_ret, target),
+    })
 
 
 def episodes(nav: pd.Series, threshold: float = 0.10) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
@@ -137,6 +166,11 @@ def main() -> None:
     tab = summary_table(nav, rf_ret)
     tab["mean_risky"] = pd.Series({**weights.mean().to_dict(), MIX: w_exp, MIX_VOL: w_vol})
     tab.to_csv(args.out / "summary.csv", index_label="strategy")
+    tickers = list(data.prices.columns.drop("SPY"))
+    target = pd.read_csv(args.src / "weights_proposed.csv", parse_dates=["date"], index_col="date")[tickers]
+    asset_ret = data.prices[tickers].reindex(nav.index).pct_change().fillna(0.0)
+    dec = summary_table(exposure_and_mix(asset_ret, spy, rf_ret, target), rf_ret)
+    dec.to_csv(args.out / "decomposition.csv", index_label="portfolio")
     ep = episode_table(nav, risky)
     ep.to_csv(args.out / "episodes.csv", index=False)
     yr = nav.groupby(nav.index.year).apply(lambda g: drawdown(g).min())
@@ -146,6 +180,11 @@ def main() -> None:
 
     with pd.option_context("display.width", 200, "display.max_columns", 40):
         print(tab.round(3).to_string())
+        print(dec.round(4).to_string())
+        m = -100 * dec["mdd"]
+        print(f"fixed_spy -> timed_assets {m['fixed_spy'] - m['timed_assets']:.2f}%p: "
+              f"timing {m['fixed_spy'] - m['timed_spy']:.2f} + mix {m['timed_spy'] - m['timed_assets']:.2f}, or "
+              f"mix {m['fixed_spy'] - m['fixed_assets']:.2f} + timing {m['fixed_assets'] - m['timed_assets']:.2f}")
         print((100 * ep.drop(columns=["peak", "trough"])).round(1).assign(peak=ep["peak"], trough=ep["trough"]).to_string())
         print(bs.round(3).to_string())
     deep = yr[BENCH] <= -0.15
