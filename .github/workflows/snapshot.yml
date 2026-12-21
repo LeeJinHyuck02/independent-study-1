@@ -1,17 +1,11 @@
-# SPX 옵션체인 일일 스냅샷 (PC가 꺼져 있어도 미국 장중에 수집한다).
+# SPX 옵션체인 스냅샷 (미국 장중에 수집한다).
 # 결과는 같은 저장소의 data-snapshots 브랜치 snapshots/ 폴더에 쌓인다.
 # 로컬로 가져오는 방법은 README "3. 옵션 데이터 수집 및 자동화" 참고.
+# 실험이 끝나 2026-12-21에 예약 실행을 지웠다(2026-12-02~12-18, 11거래일분 저장). 지금은 수동 실행만 된다.
+# 예약 실행 때는 UTC 03–20시 매시 수집(GitHub 예약이 5.5–10.5시간 늦게 시작해서)과 21:41 마감 후 점검을 돌렸다.
 name: option-chain-snapshot
 
 on:
-  schedule:
-    # 예약 실행은 실제로 5.5–10.5시간 늦게 시작한다(2026-11-19~27 관측: 16:23·19:13 UTC 예약이
-    # 22:41–04:16 UTC에 돌아 전부 장 마감 후였다). 그래서 UTC 03–20시에 매시 실행해
-    # 지연이 0–12시간 어느 쪽이어도 장중(EST 15–21 UTC, EDT 14–20 UTC)에 몇 번은 걸리게 한다.
-    # 수집기는 정규장 창(10:00–16:15 ET) 밖이거나 오늘 파일이 이미 good이면 다운로드 없이 끝낸다.
-    - cron: "17 3-20 * * 1-5"
-    # 마감 후 점검(16:41 EST / 17:41 EDT, 늦어져도 다음 개장 전): 마지막 거래일 파일이 없으면 실패 → 실패 메일
-    - cron: "41 21 * * 1-5"
   workflow_dispatch:
     inputs:
       force:
@@ -58,8 +52,8 @@ jobs:
 
       - name: Collect
         env:
-          # 마감 후 점검 회차(41 21)에서만 "마지막 거래일 파일이 없으면 실패"를 켠다
-          REQUIRE_LAST_SESSION: ${{ github.event.schedule == '41 21 * * 1-5' || inputs.require_last_session == true }}
+          # 켜면 "마지막 거래일 파일이 없으면 실패" (예약 실행 때는 마감 후 점검 회차가 켰다)
+          REQUIRE_LAST_SESSION: ${{ inputs.require_last_session == true }}
           FORCE: ${{ inputs.force == true }}
         run: |
           args="--out-dir store/snapshots"

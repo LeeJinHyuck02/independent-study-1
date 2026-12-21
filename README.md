@@ -89,7 +89,7 @@ flowchart TD
 
 | 단계 | 모듈 | 내용 | 상태 | 비고 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Step 1** | **데이터 계층** | 옵션체인 정제, VIX 기간구조, 캐시 시스템, 옵션체인 스냅샷 자동 수집(GitHub Actions) | ✅ 완료 | 2026-11-30 예약 지연 대응(매시 실행·그날 최고 품질 유지). 장중 스냅샷 11일 저장(12/02, 12/07–12/18, 12/03·04 누락) |
+| **Step 1** | **데이터 계층** | 옵션체인 정제, VIX 기간구조, 캐시 시스템, 옵션체인 스냅샷 자동 수집(GitHub Actions) | ✅ 완료 | 2026-11-30 예약 지연 대응(매시 실행·그날 최고 품질 유지). 장중 스냅샷 11일 저장(12/02, 12/07–12/18, 12/03·04 누락). 12-21 예약 수집 종료(수동 실행만) |
 | **Step 1** | **모듈 A (변동성)** | 블랙-숄즈 역문제 (해석해 적합 vs 역방향 PINN) | ✅ 완료 | 특이점 분리(Bachelier) 적용 |
 | **Step 2** | **모듈 B 엔진** | Merton 해석해·제약 QP, 다자산 Almgren–Chriss Riccati, n=1·2 FDM 교차검증 | ✅ 완료 | 2026-11-15 |
 | **Step 2** | **모듈 B 연구 (B2)** | 다자산 Almgren–Chriss PINN 차원 확장(n=1→10), 기준해 ablation | ✅ 완료 | 2026-11-19, n=10까지 오차 0.25% 미만 |
@@ -181,7 +181,7 @@ project/
 │   │   ├── module_a_robustness.py #  - 잡음·smile에 대한 PINN 편향 진단 및 손실 가중치 실험
 │   │   └── module_b.py           #   - Riccati 차원 확장, FDM 수렴, Merton γ 비교, PINN 차원 확장, PI-DeepONet
 │   └── paths.py                  # 프로젝트 루트·캐시·결과 경로 (환경변수 MFIN_ROOT로 바꿀 수 있음)
-├── .github/workflows/snapshot.yml # 옵션체인 스냅샷 예약 수집 (GitHub Actions → data-snapshots 브랜치)
+├── .github/workflows/snapshot.yml # 옵션체인 스냅샷 수집 (GitHub Actions → data-snapshots 브랜치, 12-21부터 수동 실행만)
 ├── .github/workflows/paper_trade.yml # 모의운용 (cron-job.org가 workflow_dispatch로 실행 → paper-trading 브랜치)
 ├── configs/main.toml             # 백테스트 설정 (유니버스, 기간, γ, 비용, 체결)
 ├── .streamlit/config.toml        # 앱 설정 (localhost 전용, 사용 통계 끔)
@@ -252,10 +252,12 @@ python -m mfin.experiments.module_a --summarize                     # results/mo
 ### 3. 옵션 데이터 수집 및 자동화
 yfinance는 과거 옵션체인을 주지 않으므로, 매 거래일 **미국 장중**에 SPX 옵션체인 전체를 스냅샷으로 저장해 둡니다. 놓친 날은 나중에 받을 수 없습니다.
 
-#### 자동 수집: GitHub Actions (기본, PC가 꺼져 있어도 동작)
-[.github/workflows/snapshot.yml](.github/workflows/snapshot.yml)이 평일에 매시 실행되어, 결과를 이 저장소의 **`data-snapshots` 브랜치** `snapshots/` 폴더에 커밋합니다(하루 약 300KB).
+#### 자동 수집: GitHub Actions (PC가 꺼져 있어도 동작)
+[.github/workflows/snapshot.yml](.github/workflows/snapshot.yml)이 평일에 매시 실행되어, 결과를 이 저장소의 **`data-snapshots` 브랜치** `snapshots/` 폴더에 커밋했습니다(하루 약 300KB).
 
-| 실행 (UTC) | 역할 | 비고 |
+> **종료:** 실험이 끝나 2026-12-21에 예약 실행을 지웠습니다. 저장된 스냅샷은 2026-12-02–12-18 사이 11거래일분입니다. 지금은 아래 수동 실행만 됩니다. 다시 모으려면 아래 표의 두 일정을 `on.schedule`에 되돌리면 됩니다(`cron: "17 3-20 * * 1-5"`, `cron: "41 21 * * 1-5"`, 마감 후 점검 회차는 `REQUIRE_LAST_SESSION`도 켜야 합니다).
+
+| 실행 (UTC, 종료 전) | 역할 | 비고 |
 | :--- | :--- | :--- |
 | 03:17–20:17 매시 | 수집 | 정규장 창(10:00–16:15 ET) 밖이거나 오늘 파일이 이미 good이면 다운로드 없이 종료 |
 | 21:41 | 마감 후 점검 | 마지막 거래일 파일이 없으면 실패 처리 → GitHub 실패 메일 (하루 한 번) |
@@ -426,7 +428,7 @@ Sharpe:
 - **한계**: 구간이 12–24개월이라 구간별 Sharpe의 표본 오차가 큽니다(5년 표본에서도 전략 하나의 95% 구간이 약 ±0.7이었습니다). 순위보다 국면에 따른 경향으로 읽어야 합니다. VIX 기간구조는 ^VIX3M이 2006-07, ^VIX6M이 2008-01, ^VIX9D가 2011-01부터 있습니다. 그래서 proposed의 선도변동성 마디는 2008년 이전 1–2개, 2008–2010년 3개, 2011년부터 4개입니다. 구간은 사후적으로 골랐지만 전략은 리밸런싱 때 t−1까지의 데이터만 씁니다.
 
 #### 모의운용 (Alpaca Paper)
-추천 엔진의 목표 비중을 Alpaca Paper 계좌에 하루 한 번 반영합니다. 기본 실행 경로는 GitHub Actions [paper_trade.yml](.github/workflows/paper_trade.yml)이고, 외부 스케줄러(cron-job.org)가 10:35 ET에 workflow_dispatch로 깨웁니다. 기록은 **`paper-trading` 브랜치** `paper/` 폴더(decisions.csv, orders.csv, equity.csv)에 쌓입니다.
+추천 엔진의 목표 비중을 Alpaca Paper 계좌에 하루 한 번 반영합니다. 기본 실행 경로는 GitHub Actions [paper_trade.yml](.github/workflows/paper_trade.yml)이고, 외부 스케줄러(cron-job.org)가 10:35 ET에 workflow_dispatch로 깨웁니다. 기록은 **`paper-trading` 브랜치** `paper/` 폴더(decisions.csv, orders.csv, equity.csv)에 쌓입니다. 운용은 2026-12-18(ET)에 끝났습니다. 코드에는 종료일이 없어서, 외부 스케줄러가 깨우면 다시 주문합니다.
 
 ```powershell
 pip install -e ".[live]"                                          # alpaca-py
