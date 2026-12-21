@@ -89,21 +89,21 @@ flowchart TD
 
 | 단계 | 모듈 | 내용 | 상태 | 비고 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Step 1** | **데이터 계층** | 옵션체인 정제, VIX 기간구조, 캐시 시스템, 옵션체인 스냅샷 자동 수집(GitHub Actions) | ✅ 완료 | 2026-11-30 예약 지연 대응(매시 실행·그날 최고 품질 유지), 장중 저장 확인 예정 |
+| **Step 1** | **데이터 계층** | 옵션체인 정제, VIX 기간구조, 캐시 시스템, 옵션체인 스냅샷 자동 수집(GitHub Actions) | ✅ 완료 | 2026-11-30 예약 지연 대응(매시 실행·그날 최고 품질 유지). 장중 스냅샷 11일 저장(12/02, 12/07–12/18, 12/03·04 누락) |
 | **Step 1** | **모듈 A (변동성)** | 블랙-숄즈 역문제 (해석해 적합 vs 역방향 PINN) | ✅ 완료 | 특이점 분리(Bachelier) 적용 |
 | **Step 2** | **모듈 B 엔진** | Merton 해석해·제약 QP, 다자산 Almgren–Chriss Riccati, n=1·2 FDM 교차검증 | ✅ 완료 | 2026-11-15 |
 | **Step 2** | **모듈 B 연구 (B2)** | 다자산 Almgren–Chriss PINN 차원 확장(n=1→10), 기준해 ablation | ✅ 완료 | 2026-11-19, n=10까지 오차 0.25% 미만 |
 | **Step 2** | **모듈 B 연구 (B1)** | Merton PI-DeepONet (CRRA 분리, 라벨 없는 HJB 학습), `solver="neural"` 연결, 엔진 대비 평가·백테스트 | ✅ 완료 | 2026-11-30. 효용 손실 연 3bp, 비중 L1 목표(1e-2)는 미달 |
 | **Step 3** | **모듈 C (추천 엔진)** | 상태 추정, 목표 비중, 위험 리포트, 체결 스케줄 | ✅ 1차 완료 | 실시간 CLI 포함 |
 | **Step 3** | **결과 확인 앱** | Streamlit 3탭: 오늘의 추천, 추천 근거, 백테스트 비교 | ✅ 1차 완료 | `python -m mfin.app` |
-| **Step 4** | **모듈 D (백테스트)** | 2021–2025 rolling 백테스트, 5개 전략 비교, AC 충격비용 차감, ablation(γ·AUM×체결 방식·리밸런싱 주기) | ✅ 2차 완료 | 2026-11-30. 엔진 대 DeepONet 비교는 6절. Sharpe 부트스트랩 검정 2026-12-06. 국면별(상승·횡보·하락) 백테스트 2026-12-09. 체결 Monte Carlo는 해석적 평균–분산(ablation)으로 대체 |
-| **Step 4** | **모듈 D (모의운용)** | Alpaca Paper 연동: 하루 한 번 엔진 비중 반영, 2%p 임계치, 3분할 주문, 체결·슬리피지 기록 | 🔄 진행 중 | 2026-12-06 코드 완성, 12/7(ET)부터 운용 |
+| **Step 4** | **모듈 D (백테스트)** | 2021–2025 rolling 백테스트, 5개 전략 비교, AC 충격비용 차감, ablation(γ·AUM×체결 방식·리밸런싱 주기) | ✅ 2차 완료 | 2026-11-30. 엔진 대 DeepONet 비교는 6절. Sharpe 부트스트랩 검정 2026-12-06. 국면별(상승·횡보·하락) 백테스트 2026-12-09. 최대낙폭 분석(하락 구간·고정 비중 비교) 2026-12-19. 체결 Monte Carlo는 해석적 평균–분산(ablation)으로 대체 |
+| **Step 4** | **모듈 D (모의운용)** | Alpaca Paper 연동: 하루 한 번 엔진 비중 반영, 2%p 임계치, 3분할 주문, 체결·슬리피지 기록, 규칙별 사후 비교 | ✅ 완료 | 2026-12-07 ~ 12-18(ET) 10거래일 운용 후 종료. 결과는 실행 가이드 4절 "모의운용" |
 
 ---
 
 ## 💻 설치 및 개발 환경
 
-프로젝트 루트의 가상환경(`.venv`)이 기본 제공됩니다. 새로운 환경을 구성할 경우 아래 단계에 따라 설치합니다.
+가상환경(`.venv`)은 저장소에 포함되지 않으므로(`.gitignore` 대상) 아래 단계에 따라 만듭니다.
 
 > [!NOTE]
 > PyTorch는 CPU 전용 빌드로 설치하여 패키지 용량과 종속성 충돌을 최소화했습니다.
@@ -149,10 +149,21 @@ project/
 │   │   ├── risk.py               #   - 변동성, VaR/CVaR, 위험기여도, 보호적 풋 비용
 │   │   ├── execution.py          #   - 주문 수량, 충격 행렬 Λ, 체결 스케줄
 │   │   └── engine.py             #   - recommend() (solver 선택), 실시간 상태, CLI
-│   ├── backtest/                 # [모듈 D] Rolling-window 백테스트
+│   ├── backtest/                 # [모듈 D] Rolling-window 백테스트와 분석
 │   │   ├── strategies.py         #   - SPY B&H, 1/N, Markowitz, Merton(EWMA), 제안 모델(VIX)
 │   │   ├── rolling.py            #   - 설정 로딩, 데이터 정렬, 시뮬레이션 루프, 결과 저장
-│   │   └── metrics.py            #   - CAGR, Sharpe, Sortino, MDD, Calmar, 회전율, 비용 손실
+│   │   ├── metrics.py            #   - CAGR, Sharpe, Sortino, MDD, Calmar, 회전율, 비용 손실
+│   │   ├── costs.py              #   - 비례비용 + 체결 방식별 기대 일시충격비용 (none·immediate·twap·ac)
+│   │   ├── ablation.py           #   - γ, 운용자산 × 체결 방식, 리밸런싱 주기 ablation
+│   │   ├── bootstrap.py          #   - Sharpe 차이 정상 부트스트랩 검정 (Holm 보정, Memmel 대조)
+│   │   ├── regimes.py            #   - 국면별(상승·횡보·하락) 구간 백테스트
+│   │   ├── vol_input.py          #   - 변동성 입력(VIX vs EWMA) 효과 분해 (산포·타이밍)
+│   │   ├── drawdowns.py          #   - 최대낙폭 분석: 하락 구간별 손실, 고정 비중 비교, MDD 차이 부트스트랩
+│   │   └── report_figures.py     #   - 최종 보고서 그림(PDF)·표 (저장된 결과만 사용)
+│   ├── live/                     # [모듈 D] Alpaca Paper 모의운용
+│   │   ├── alpaca_client.py      #   - 브로커 인터페이스와 Alpaca Paper 구현 (paper 엔드포인트 전용)
+│   │   ├── paper_trader.py       #   - 하루 한 번 목표 비중 반영 (2%p 임계치, 3분할 주문, CSV 기록)
+│   │   └── paper_compare.py      #   - 리밸런싱 규칙별 사후 비교, 실행 손실(분할 대기·체결) 분해
 │   ├── app/                      # [결과 확인 앱] Streamlit (python -m mfin.app)
 │   │   ├── main.py               #   - 화면: 오늘의 추천 / 추천 근거 / 백테스트 비교
 │   │   ├── data.py               #   - 추천·백테스트 결과를 표와 그림용 데이터로 변환, 해석 문장
@@ -165,16 +176,18 @@ project/
 │   │   ├── function_sampler.py   #   - 입력 함수 u 표본기 (2020년 이전 시장 상태 기반, 누수 방지)
 │   │   ├── model.py              #   - DeepONet (정책·가치 헤드, 닫힌 형태 branch 특성)
 │   │   └── merton_hjb.py         #   - HJB 손실·학습, 엔진 기준해, solver="neural" 추론(분포 밖이면 QP 대체)
-│   └── experiments/              # [실험 및 시각화]
-│       ├── module_a.py           #   - 합성/실데이터 벤치마크 실험 및 표/그래프 생성
-│       ├── module_a_robustness.py #  - 잡음·smile에 대한 PINN 편향 진단 및 손실 가중치 실험
-│       └── module_b.py           #   - Riccati 차원 확장, FDM 수렴, Merton γ 비교, PINN 차원 확장, PI-DeepONet
+│   ├── experiments/              # [실험 및 시각화]
+│   │   ├── module_a.py           #   - 합성/실데이터 벤치마크 실험 및 표/그래프 생성
+│   │   ├── module_a_robustness.py #  - 잡음·smile에 대한 PINN 편향 진단 및 손실 가중치 실험
+│   │   └── module_b.py           #   - Riccati 차원 확장, FDM 수렴, Merton γ 비교, PINN 차원 확장, PI-DeepONet
+│   └── paths.py                  # 프로젝트 루트·캐시·결과 경로 (환경변수 MFIN_ROOT로 바꿀 수 있음)
 ├── .github/workflows/snapshot.yml # 옵션체인 스냅샷 예약 수집 (GitHub Actions → data-snapshots 브랜치)
+├── .github/workflows/paper_trade.yml # 모의운용 (cron-job.org가 workflow_dispatch로 실행 → paper-trading 브랜치)
 ├── configs/main.toml             # 백테스트 설정 (유니버스, 기간, γ, 비용, 체결)
 ├── .streamlit/config.toml        # 앱 설정 (localhost 전용, 사용 통계 끔)
 ├── tests/                        # 단위 및 통합 테스트 (pytest)
 ├── data_cache/                   # 다운로드 캐시 및 일일 스냅샷 (gitignore 대상)
-├── results/                      # 실험 결과 표(.tex, .csv) 및 차트(.png)
+├── results/                      # 실험 결과 표(.csv), 차트(.png), 보고서 그림(.pdf)
 ├── 구현방안.md                   # 전체 아키텍처 및 구현 세부 계획서
 └── 설계대안.md                   # 방법론 비교 및 의사결정 근거 보고서
 ```
@@ -187,10 +200,11 @@ project/
 Pytest 마커(`slow`, `network`)를 통해 필요한 범위의 테스트를 선택 실행합니다.
 
 ```powershell
-# 1) 빠른 단위 테스트 (기본 권장, 약 3초)
+# 1) 빠른 단위 테스트 (기본 권장, 219개, 약 10초, 네트워크 불필요)
 python -m pytest
 
-# 2) PINN 신경망 학습 검증 (합성 데이터 대상, CPU 기준 약 3분)
+# 2) 신경망 학습 검증 3개 (CPU 기준 1–3분): 역방향 BS-PINN·AC PINN(합성 데이터),
+#    DeepONet 대 QP(2021–2025 실제 상태라 첫 실행 때 시세를 내려받으므로 네트워크 필요)
 python -m pytest -m slow
 
 # 3) 실시간 금융 API 연동 스모크 테스트 (네트워크 필요)
@@ -231,7 +245,7 @@ python -m mfin.experiments.module_a --summarize                     # results/mo
 
 - 주말 체인(11/06, 전부 마지막 체결가)에서는 PINN − Brent가 최대 1.21 vol pt였는데, 장중 호가로는 0.46 vol pt로 줄었습니다.
 - PINN과 엔진(같은 밴드의 상수 σ 최소제곱)은 5개 중 4개 만기에서 0.07 vol pt 이내입니다. 연말 만기(T=0.08)만 0.39 vol pt 벌어졌는데, L-BFGS 마지막 단계에서 σ가 0.1505 → 0.1529로 움직인 채 끝나 수렴이 덜 된 것으로 보입니다.
-- 같은 날 VIX 지수들은 ATM 내재변동성보다 3–5 vol pt 높습니다(1개월 VIX 18.4% 대 ATM 14.8%). VIX는 OTM 풋까지 넣는 분산 스왑 방식이라 skew만큼 ATM보다 높게 나옵니다. 백테스트의 proposed(VIX 입력)가 현금을 많이 드는 이유 중 하나이고, 모의운용(옵션체인 ATM 입력)과의 차이를 만드는 요인입니다.
+- 같은 날 VIX 지수들은 ATM 내재변동성보다 3–5 vol pt 높습니다(1개월 VIX 18.4% 대 ATM 14.9%). VIX는 OTM 풋까지 넣는 분산 스왑 방식이라 skew만큼 ATM보다 높게 나옵니다. 백테스트의 proposed(VIX 입력)가 현금을 많이 드는 이유 중 하나이고, 모의운용(옵션체인 ATM 입력)과의 차이를 만드는 요인입니다.
 
 ---
 
@@ -271,9 +285,9 @@ python -m mfin.data.snapshot_collector --require-last-session   # 마지막 거�
 > 반드시 **장중**에 수집해야 합니다. 장이 끝나면 호가가 갱신되지 않고(주말에는 지워져 마지막 체결가만 남음), 종목마다 시각이 다른 가격이 섞여 내재변동성이 왜곡됩니다.
 
 #### 대안: Windows 작업 스케줄러 (Yahoo가 GitHub 서버를 막을 때)
-PC가 켜져 있고 로그인된 상태에서만 동작합니다. 장중이면 어느 시각이든 되므로, PC가 주로 켜져 있는 시간(겨울 한국 시간 23:30–06:00 사이)을 고르면 됩니다. 아래는 한국 시간 00:30(겨울 10:30 ET), 화~토요일 예시입니다.
+PC가 켜져 있고 로그인된 상태에서만 동작합니다. 장중이면 어느 시각이든 되므로, PC가 주로 켜져 있는 시간(겨울 한국 시간 23:30–06:00 사이)을 고르면 됩니다. 아래는 한국 시간 00:30(겨울 10:30 ET), 화~토요일 예시입니다(`C:\path\to\project`는 실제 프로젝트 폴더로 바꿉니다).
 ```powershell
-schtasks /Create /TN "mfin_spx_snapshot" /SC WEEKLY /D TUE,WED,THU,FRI,SAT /ST 00:30 /TR "\"C:\Users\wlsgu\Documents\3학년 2학기\수학탐구\project\.venv\Scripts\python.exe\" -m mfin.data.snapshot_collector"
+schtasks /Create /TN "mfin_spx_snapshot" /SC WEEKLY /D TUE,WED,THU,FRI,SAT /ST 00:30 /TR "\"C:\path\to\project\.venv\Scripts\python.exe\" -m mfin.data.snapshot_collector"
 schtasks /Delete /TN "mfin_spx_snapshot" /F    # 삭제
 ```
 
@@ -428,6 +442,24 @@ python -m mfin.live.paper_compare --ref origin/paper-trading      # 규칙별 �
 - 슬리피지: 결정 시점 IEX 최근 체결가 대비 체결가 (bp, + = 불리).
 - 사후 비교: 매일 기록된 목표 비중에 리밸런싱 기준만 바꿔(2%p, 1%p, 0.5%p, 매일) 비용 0·실측 슬리피지·백테스트 비용으로 다시 계산하고, 실제 계좌·SPY와 나란히 둡니다. 결정 시각 가격은 yfinance 1분봉(약 30일만 제공)이라 `prices.csv`에 저장해 두고 다시 씁니다.
 
+**운용 결과** (2026-12-07 ~ 12-18 ET 10거래일. 첫 결정 시각의 계좌 평가액에서 12/18 종가까지, `results/paper_compare/`)
+
+| 항목 | 값 |
+|---|---:|
+| 실제 계좌 수익률 | −1.32% |
+| 같은 목표 비중, 2%p 규칙 시뮬레이션 (비용 0 / 실측 슬리피지 0.53bp / 백테스트 5bp) | −1.35% / −1.36% / −1.43% |
+| 같은 목표 비중, 매일 리밸런싱 시뮬레이션 (비용 0) | −1.36% |
+| SPY 보유 | +0.53% |
+| 리밸런싱한 날 (2%p 규칙, 첫날 매수 포함) | 10일 중 8일 |
+| 주문 / 체결 | 87건 / 84건 |
+| 도착가 대비 실행 손실 (+ = 불리) | −3.0bp = 분할 대기 −3.5bp + 체결 +0.5bp |
+| 체결 지연 (중앙값 / 최대) | 2.0초 / 9.0초 |
+
+- 운용 기간이 2주라 성과 비교가 아니라 시스템 실증으로 봅니다. 목표 비중 계산, 임계치 판단, 분할 주문, 기록, 사후 비교가 10거래일 동안 끊기지 않고 돌았습니다.
+- 실제 계좌는 같은 규칙의 비용 0 시뮬레이션보다 0.03%p(약 $320) 높습니다. 분할 체결 동안의 가격 변화, 체결가 차이, 가격 출처 차이를 합친 값입니다.
+- 임계치 1%p는 2%p와, 0.5%p는 매일 리밸런싱과 결과가 같았습니다.
+- 실측 슬리피지(금액 가중 0.53bp)는 백테스트의 비례비용 가정 5bp의 약 1/10입니다. 다만 Alpaca Paper는 시장충격을 흉내 내지 않으므로 실제 체결 비용의 하한으로 봐야 합니다.
+
 ### 5. 오늘 기준 추천 (모듈 C)
 ```powershell
 python -m mfin.portfolio.engine --gamma 5 --aum 1e6               # SPX 옵션체인 -> VIX -> EWMA 순으로 변동성 결정
@@ -577,7 +609,7 @@ python -m mfin.app --server.port 8502       # 다른 포트
 - QP는 cvxpy 없이 정확하게 풉니다.
   - 예산 승수를 고정하면 NNLS(Lawson–Hanson)가 됩니다.
   - 승수는 brentq로 찾고, 자유 집합에서 KKT 등식계로 다듬습니다.
-  - KKT 잔차 ≤ 1e-10이고, 해 하나에 약 0.4ms가 걸립니다.
+  - 무작위 200건 시험에서 KKT 잔차 ≤ 1e-10입니다. 2021–2025 실제 상태 360건에서는 KKT 잔차가 최대 6e-17, 풀이 시간이 중앙값 0.62ms(p95 1.5ms)입니다(`results/module_b/qp_real_summary.csv`).
 - **구간 정책**: 비중을 한 달 동안 고정하면 구간 평균 $\bar m,\ \bar\Sigma$로 푼 QP가 그 구간의 정확한 최적해입니다. log 부가 정규분포라 CRRA 기대효용이 $\exp\big((1-\gamma)\Delta[\bar r + \pi^\top\bar m - \tfrac{\gamma}{2}\pi^\top\bar\Sigma\pi]\big)$에 비례하기 때문입니다.
 
 ### 2. 다자산 Almgren–Chriss: 행렬 Riccati와 닫힌 해
